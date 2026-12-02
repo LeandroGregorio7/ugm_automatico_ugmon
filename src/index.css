@@ -1,0 +1,45 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
+@import '@arcgis/core/assets/esri/themes/light/main.css';
+@import 'tailwindcss';
+
+:root {
+  --df-navy: #0F3D5E;
+  --df-teal: #173C46;
+  --arcgis-blue: #0079C1;
+  --df-accent: #00897B;
+  --df-bg: #F4F6F9;
+  --df-border: #DDE3EA;
+}
+
+* { box-sizing: border-box; }
+html, body, #root { height: 100%; margin: 0; }
+body {
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+  background: var(--df-bg);
+  color: #1E293B;
+}
+
+.report-sheet {
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  box-shadow: 0 2px 10px rgba(15, 61, 94, 0.08);
+  font-family: Arial, Helvetica, sans-serif;
+  color: #111827;
+}
+
+.editable-field {
+  border-bottom: 1px dashed #94a3b8;
+  padding: 1px 3px;
+  border-radius: 3px;
+}
+
+.editable-field:hover,
+.editable-field:focus {
+  background: #eff6ff;
+  outline: 1px solid #0079C1;
+}
+
+.locked-layer-badge {
+  background: #f1f5f9;
+  border-left: 3px solid #0079C1;
+}

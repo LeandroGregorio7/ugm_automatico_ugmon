@@ -1,0 +1,1588 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  Archive,
+  Camera,
+  CheckCircle2,
+  Crosshair,
+  FileDown,
+  FileText,
+  Hash,
+  HelpCircle,
+  History,
+  Image as ImageIcon,
+  Layers,
+  Loader2,
+  MapPin,
+  Pentagon,
+  Play,
+  Plus,
+  Printer,
+  Settings2,
+  Square,
+  Trash2,
+  UploadCloud,
+  X,
+} from 'lucide-react'
+import {
+  DEFAULT_PORTAL_SETTINGS,
+  captureNativeLayerMaps,
+  createUgmMapRuntime,
+  exportEnterprisePrintPdf,
+  runSpatialInterference,
+  showFeatureOnArcGISView,
+  type UgmMapRuntime,
+} from '@/lib/arcgis-ugm'
+import {
+  computeGeometryMetrics,
+  createPointBuffer,
+  parseUploadedGeoFiles,
+  uid,
+  utm23sToLatLon,
+} from '@/lib/geo-utils'
+import {
+  buildDocxBlob,
+  downloadBlob,
+  exportBatchDocxZip,
+  exportReportPdf,
+  exportReportPng,
+} from '@/lib/report-export'
+import type {
+  InterferenceGroup,
+  PortalSettings,
+  SimpleGeoJSONFeature,
+  UgmQueueItem,
+} from '@/types/ugm'
+
+const SETTINGS_KEY = 'ugm-dflegal-arcgis-settings-v1'
+const LOGO_URL = `${import.meta.env.BASE_URL}assets/logo-dflegal.jpeg`
+
+type TabKey = 'input' | 'triage' | 'history' | 'report'
+
+function loadSavedSettings(): PortalSettings {
+  try {
+    const raw = localStorage.getItem(SETTINGS_KEY)
+    if (raw) return { ...DEFAULT_PORTAL_SETTINGS, ...JSON.parse(raw) }
+  } catch {
+    // ignore storage errors
+  }
+  return DEFAULT_PORTAL_SETTINGS
+}
+
+export default function App() {
+  const mapContainerRef = useRef<HTMLDivElement | null>(null)
+  const runtimeRef = useRef<UgmMapRuntime | null>(null)
+  const reportRootRef = useRef<HTMLDivElement | null>(null)
+
+  const [settings, setSettings] = useState<PortalSettings>(loadSavedSettings)
+  const [mapStatus, setMapStatus] = useState<'connecting' | 'ready' | 'error'>('connecting')
+  const [mapError, setMapError] = useState('')
+  const [layerCount, setLayerCount] = useState(0)
+  const [busyMessage, setBusyMessage] = useState('')
+  const [toast, setToast] = useState('')
+
+  const [activeTab, setActiveTab] = useState<TabKey>('input')
+  const [showPortalModal, setShowPortalModal] = useState(false)
+  const [showHelpModal, setShowHelpModal] = useState(false)
+
+  // Batch metadata defaults
+  const [batchStartNum, setBatchStartNum] = useState('167')
+  const [batchYear, setBatchYear] = useState('2026')
+  const [batchDate, setBatchDate] = useState(() => new Date().toLocaleDateString('pt-BR'))
+  const [batchSei, setBatchSei] = useState('04017-00032383/2025-03')
+  const [batchAddress, setBatchAddress] = useState('Distrito Federal')
+  const [batchAuthor, setBatchAuthor] = useState('Leandro da Silva Gregorio')
+  const [batchReg, setBatchReg] = useState('183991-8')
+
+  // Coordinate input state
+  const [coordText, setCoordText] = useState('')
+  const [coordCrs, setCoordCrs] = useState<'wgs84' | 'utm23s'>('wgs84')
+  const [coordBuffer, setCoordBuffer] = useState(0)
+
+  // Queue state
+  const [queue, setQueue] = useState<UgmQueueItem[]>([])
+  const [activeId, setActiveId] = useState<string | null>(null)
+  const [uploadHistYear, setUploadHistYear] = useState('auto')
+
+  const activeItem = useMemo(
+    () => queue.find((item) => item.id === activeId) || null,
+    [queue, activeId]
+  )
+
+  const notify = (msg: string) => {
+    setToast(msg)
+    window.setTimeout(() => setToast((cur) => (cur === msg ? '' : cur)), 3200)
+  }
+
+  const createQueueItem = (
+    feature: SimpleGeoJSONFeature,
+    sourceName: string,
+    indexOffset: number
+  ): UgmQueueItem => {
+    const start = parseInt(batchStartNum || '1', 10)
+    const propName = String(
+      feature.properties?.name || feature.properties?.NOME || feature.properties?.endereco || ''
+    ).trim()
+    const metrics = computeGeometryMetrics(feature)
+    const address = propName
+      ? `${propName} — ${batchAddress}`
+      : `${batchAddress} (Área ${indexOffset + 1})`
+    const ugmNum = String(start + indexOffset)
+    return {
+      id: uid('item'),
+      ugmNumber: ugmNum,
+      ugmYear: batchYear,
+      date: batchDate,
+      seiProcess: batchSei,
+      address,
+      sourceName,
+      feature,
+      metrics,
+      author: batchAuthor,
+      role: 'Analista de planejamento urbano e infraestrutura/Assessor UGMON',
+      reg: batchReg,
+      introText: `Trata-se de estudo técnico da área localizada no endereço ${address}, conforme processo SEI ${batchSei}, considerando a poligonal/coordenadas analisadas no WebMap oficial da UGMON/DF Legal.`,
+      conclusionText:
+        'Ressalta-se que as imagens de satélite utilizadas podem conter deslocamentos e/ou imprecisões geolocacionais. Portanto, é recomendável que essas informações sejam complementadas com dados obtidos em vistoria de campo.',
+      analyzed: false,
+      interferences: [],
+      situationMapDataUrl: '',
+      occupancy: [
+        { year: 2021, added: 0, removed: 0, total: 0 },
+        { year: 2022, added: 0, removed: 0, total: 0 },
+        { year: 2023, added: 0, removed: 0, total: 0 },
+        { year: 2024, added: 0, removed: 0, total: 0 },
+        { year: 2025, added: 0, removed: 0, total: 0 },
+      ],
+      histImages: [],
+    }
+  }
+
+  const enqueueFeatures = (items: Array<{ feature: SimpleGeoJSONFeature; sourceName: string }>) => {
+    if (items.length === 0) return
+    setQueue((prev) => {
+      const created = items.map((entry, idx) =>
+        createQueueItem(entry.feature, entry.sourceName, prev.length + idx)
+      )
+      setActiveId(created[created.length - 1].id)
+      return [...prev, ...created]
+    })
+  }
+
+  // Initialize native ArcGIS Enterprise WebMap
+  const initArcGIS = async (cfg: PortalSettings) => {
+    if (!mapContainerRef.current) return
+    runtimeRef.current?.destroy()
+    runtimeRef.current = null
+    setMapStatus('connecting')
+    setMapError('')
+
+    try {
+      const runtime = await createUgmMapRuntime(mapContainerRef.current, cfg, (drawnFeature) => {
+        enqueueFeatures([{ feature: drawnFeature, sourceName: 'Desenho no WebMap' }])
+        notify('Geometria desenhada e adicionada à fila!')
+      })
+      runtimeRef.current = runtime
+      setLayerCount(runtime.operationalLayers.length)
+      setMapStatus('ready')
+      notify(`WebMap conectado (${runtime.operationalLayers.length} camadas consultáveis).`)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erro ao conectar ao Portal ArcGIS Enterprise.'
+      setMapError(msg)
+      setMapStatus('error')
+    }
+  }
+
+  useEffect(() => {
+    void initArcGIS(settings)
+    return () => {
+      runtimeRef.current?.destroy()
+      runtimeRef.current = null
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  useEffect(() => {
+    if (runtimeRef.current && activeItem) {
+      void showFeatureOnArcGISView(runtimeRef.current, activeItem.feature)
+    }
+  }, [activeId])
+
+  const updateActiveItem = (updater: (item: UgmQueueItem) => UgmQueueItem) => {
+    if (!activeId) return
+    setQueue((prev) => prev.map((it) => (it.id === activeId ? updater(it) : it)))
+  }
+
+  const handleUploadFiles = async (files: FileList | null) => {
+    if (!files || files.length === 0) return
+    try {
+      const parsed = await parseUploadedGeoFiles(files)
+      if (parsed.length === 0) {
+        notify('Nenhuma feição válida encontrada nos arquivos enviados.')
+        return
+      }
+      enqueueFeatures(parsed)
+      notify(`${parsed.length} feição(ões) adicionada(s) à fila.`)
+    } catch {
+      notify('Erro ao ler arquivo geoespacial. Verifique se é KML, KMZ, GeoJSON ou SHP (.zip).')
+    }
+  }
+
+  const handleAddCoordinates = () => {
+    const lines = coordText
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean)
+    const batch: Array<{ feature: SimpleGeoJSONFeature; sourceName: string }> = []
+    lines.forEach((line, idx) => {
+      const nums = line
+        .split(/[,;\s]+/)
+        .map(Number)
+        .filter((n) => !Number.isNaN(n))
+      if (nums.length >= 2) {
+        let lat = nums[0]
+        let lon = nums[1]
+        if (coordCrs === 'utm23s') [lat, lon] = utm23sToLatLon(nums[0], nums[1])
+        const feature: SimpleGeoJSONFeature =
+          coordBuffer > 0
+            ? createPointBuffer(lon, lat, coordBuffer, { name: `Coordenada ${idx + 1}` })
+            : {
+                type: 'Feature',
+                properties: { name: `Coordenada ${idx + 1}` },
+                geometry: { type: 'Point', coordinates: [lon, lat] },
+              }
+        batch.push({ feature, sourceName: `Coord (${coordCrs.toUpperCase()})` })
+      }
+    })
+    if (batch.length === 0) {
+      notify('Informe pares válidos, ex.: -15.72607, -47.82975')
+      return
+    }
+    enqueueFeatures(batch)
+    setCoordText('')
+    notify(`${batch.length} coordenada(s) adicionada(s) à fila.`)
+  }
+
+  const handleApplySequence = () => {
+    const start = parseInt(batchStartNum || '1', 10)
+    setQueue((prev) =>
+      prev.map((item, idx) => ({
+        ...item,
+        ugmNumber: String(start + idx),
+        ugmYear: batchYear,
+        date: batchDate,
+        seiProcess: batchSei,
+        author: batchAuthor,
+        reg: batchReg,
+      }))
+    )
+    notify('Numeração sequencial aplicada a toda a fila.')
+  }
+
+  const handleRunBatchInterference = async () => {
+    const runtime = runtimeRef.current
+    if (!runtime) {
+      notify('Conecte ao WebMap da DF Legal antes de rodar a interferência.')
+      return
+    }
+    if (queue.length === 0) {
+      notify('Adicione pelo menos uma área ou ponto na fila.')
+      return
+    }
+
+    setBusyMessage(`Consultando ${runtime.operationalLayers.length} camadas para ${queue.length} item(ns)...`)
+    try {
+      const updated: UgmQueueItem[] = []
+      for (let i = 0; i < queue.length; i++) {
+        const item = queue[i]
+        setBusyMessage(`Analisando UGM ${item.ugmNumber}/${item.ugmYear} (${i + 1}/${queue.length})...`)
+        const interferences = await runSpatialInterference(runtime, item.feature)
+        updated.push({ ...item, analyzed: true, interferences })
+      }
+      setQueue(updated)
+      setActiveTab('triage')
+      notify(`Análise concluída para ${updated.length} relatório(s)!`)
+    } finally {
+      setBusyMessage('')
+    }
+  }
+
+  const handleApplyTriageToBatch = () => {
+    if (!activeItem) return
+    const allowedLayerIds = new Set(
+      activeItem.interferences.filter((i) => i.selected).map((i) => i.layerId)
+    )
+    setQueue((prev) =>
+      prev.map((item) => ({
+        ...item,
+        interferences: item.interferences.map((inf) => ({
+          ...inf,
+          selected: allowedLayerIds.has(inf.layerId),
+        })),
+      }))
+    )
+    notify('Seleção de camadas aplicada a todos os relatórios da fila.')
+  }
+
+  const handleCaptureMaps = async (captureAllBatch: boolean) => {
+    const runtime = runtimeRef.current
+    if (!runtime) return
+    const targets = captureAllBatch ? queue : activeItem ? [activeItem] : []
+    if (targets.length === 0) return
+
+    try {
+      const mapUpdates = new Map<string, { situationMapDataUrl: string; layerImages: Record<string, string> }>()
+      for (const item of targets) {
+        const res = await captureNativeLayerMaps(runtime, item, (msg) => setBusyMessage(msg))
+        mapUpdates.set(item.id, res)
+      }
+      setQueue((prev) =>
+        prev.map((item) => {
+          const cap = mapUpdates.get(item.id)
+          if (!cap) return item
+          return {
+            ...item,
+            situationMapDataUrl: cap.situationMapDataUrl,
+            interferences: item.interferences.map((inf) => ({
+              ...inf,
+              mapImageDataUrl: cap.layerImages[inf.id] || inf.mapImageDataUrl,
+            })),
+          }
+        })
+      )
+      notify(`Mapas oficiais capturados para ${targets.length} relatório(s)!`)
+      setActiveTab('report')
+    } finally {
+      setBusyMessage('')
+    }
+  }
+
+  const handleUploadHistImages = async (files: FileList | null) => {
+    if (!files || !activeItem) return
+    const added: Array<{ year: string; dataUrl: string; label: string }> = []
+    for (const f of Array.from(files)) {
+      const match = f.name.match(/20[1-2][0-9]/)
+      const year = uploadHistYear === 'auto' ? (match ? match[0] : '2025') : uploadHistYear
+      const dataUrl = await new Promise<string>((resolve) => {
+        const reader = new FileReader()
+        reader.onload = () => resolve(String(reader.result || ''))
+        reader.readAsDataURL(f)
+      })
+      added.push({ year, dataUrl, label: f.name })
+    }
+    updateActiveItem((it) => ({ ...it, histImages: [...it.histImages, ...added] }))
+  }
+
+  const handleSavePortalSettings = () => {
+    try {
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings))
+    } catch {
+      // ignore
+    }
+    setShowPortalModal(false)
+    void initArcGIS(settings)
+  }
+
+  const startSketch = (tool: 'polygon' | 'rectangle' | 'point') => {
+    if (!runtimeRef.current) {
+      notify('Aguarde o carregamento do WebMap.')
+      return
+    }
+    runtimeRef.current.sketch.create(tool)
+    notify(`Modo desenho (${tool}) ativo no WebMap.`)
+  }
+
+  const groupMeta: Array<{ key: InterferenceGroup; label: string }> = [
+    { key: 'fundiaria', label: 'Situação Fundiária' },
+    { key: 'urbanistica', label: 'Situação Urbanística' },
+    { key: 'ambiental', label: 'Situação Ambiental' },
+    { key: 'outras', label: 'Outras Camadas do WebMap' },
+  ]
+
+  return (
+    <div className="min-h-screen flex flex-col bg-[#F4F6F9]">
+      {/* TOP BAR */}
+      <header className="bg-[#0F3D5E] text-white border-b border-[#0a2b42] px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 shrink-0">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="bg-white rounded px-1.5 py-1 flex items-center justify-center shrink-0">
+            <img src={LOGO_URL} alt="DF Legal" className="h-7 w-auto object-contain" />
+          </div>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <h1 className="text-sm sm:text-base font-bold tracking-tight truncate">
+                UGMON • Gerador de Relatórios UGM
+              </h1>
+              <span className="hidden sm:inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold bg-[#0079C1] text-white">
+                ArcGIS Enterprise Native
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-300 truncate">
+              Secretaria de Estado de Proteção da Ordem Urbanística — DF Legal
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 flex-wrap">
+          <button
+            onClick={() => setShowPortalModal(true)}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded text-xs font-medium bg-[#173C46] hover:bg-[#1e4d59] border border-slate-500/40 transition"
+          >
+            <span
+              className={`w-2 h-2 rounded-full ${
+                mapStatus === 'ready'
+                  ? 'bg-emerald-400'
+                  : mapStatus === 'connecting'
+                  ? 'bg-amber-400 animate-pulse'
+                  : 'bg-rose-400'
+              }`}
+            />
+            <span>
+              {mapStatus === 'ready'
+                ? `Portal Conectado (${layerCount} camadas)`
+                : mapStatus === 'connecting'
+                ? 'Conectando ao Portal...'
+                : 'Erro no Portal (Configurar)'}
+            </span>
+            <Settings2 className="w-3.5 h-3.5 opacity-80" />
+          </button>
+          <button
+            onClick={() => setShowHelpModal(true)}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded text-xs font-medium bg-white/10 hover:bg-white/20 transition"
+          >
+            <HelpCircle className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Guia</span>
+          </button>
+        </div>
+      </header>
+
+      {/* WORKSPACE */}
+      <main className="flex-1 grid grid-cols-1 lg:grid-cols-12 min-h-0">
+        {/* LEFT: NATIVE ARCGIS WEBMAP */}
+        <section className="lg:col-span-6 xl:col-span-7 flex flex-col border-b lg:border-b-0 lg:border-r border-[#DDE3EA] bg-white relative">
+          <div className="px-3 py-2 bg-slate-50 border-b border-[#DDE3EA] flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className="text-[11px] font-semibold text-slate-600 mr-1">Desenhar no WebMap:</span>
+              <button
+                onClick={() => startSketch('polygon')}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium bg-white border border-slate-300 hover:border-[#0079C1] hover:text-[#0079C1]"
+              >
+                <Pentagon className="w-3.5 h-3.5" /> Polígono
+              </button>
+              <button
+                onClick={() => startSketch('rectangle')}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium bg-white border border-slate-300 hover:border-[#0079C1] hover:text-[#0079C1]"
+              >
+                <Square className="w-3.5 h-3.5" /> Retângulo
+              </button>
+              <button
+                onClick={() => startSketch('point')}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium bg-white border border-slate-300 hover:border-[#0079C1] hover:text-[#0079C1]"
+              >
+                <MapPin className="w-3.5 h-3.5" /> Ponto
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <button
+                onClick={() =>
+                  runtimeRef.current && activeItem && void showFeatureOnArcGISView(runtimeRef.current, activeItem.feature)
+                }
+                className="inline-flex items-center gap-1 px-2 py-1 rounded text-xs font-medium bg-white border border-slate-300 hover:bg-slate-100"
+                title="Centralizar na feição ativa"
+              >
+                <Crosshair className="w-3.5 h-3.5" /> Centralizar
+              </button>
+            </div>
+          </div>
+
+          <div className="relative flex-1 min-h-[420px] lg:min-h-[640px]">
+            <div ref={mapContainerRef} className="w-full h-full min-h-[420px] lg:min-h-[640px]" />
+
+            {mapStatus === 'error' && (
+              <div className="absolute inset-0 bg-slate-900/75 flex items-center justify-center p-6 z-20">
+                <div className="bg-white rounded-xl max-w-md p-5 shadow-2xl space-y-3 text-xs">
+                  <h3 className="font-bold text-sm text-rose-700">Autenticação / Conexão ao Portal Necessária</h3>
+                  <p className="text-slate-600">{mapError}</p>
+                  <p className="text-slate-500">
+                    Confirme que você está na rede/conta da DF Legal e que esta URL está liberada no OAuth Client ID{' '}
+                    <code className="bg-slate-100 px-1 rounded">{settings.oauthClientId}</code>.
+                  </p>
+                  <div className="flex justify-end gap-2">
+                    <button
+                      onClick={() => setShowPortalModal(true)}
+                      className="px-3 py-1.5 rounded bg-slate-100 font-semibold text-slate-700"
+                    >
+                      Configurar Portal
+                    </button>
+                    <button
+                      onClick={() => void initArcGIS(settings)}
+                      className="px-3 py-1.5 rounded bg-[#0079C1] font-semibold text-white"
+                    >
+                      Tentar Novamente
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {busyMessage && (
+              <div className="absolute top-3 left-1/2 -translate-x-1/2 z-30 bg-[#0F3D5E]/95 text-white px-4 py-2 rounded-full text-xs font-medium shadow-lg flex items-center gap-2">
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <span>{busyMessage}</span>
+              </div>
+            )}
+
+            {/* Telemetry Pill */}
+            <div className="absolute bottom-3 left-3 z-10 bg-white/95 backdrop-blur border border-slate-200 rounded-lg px-3 py-2 shadow-md text-[11px] space-y-0.5 max-w-xs">
+              <div className="font-bold text-[#0F3D5E] flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-sm bg-red-600 inline-block" />
+                <span className="truncate">
+                  {activeItem
+                    ? `UGM ${activeItem.ugmNumber}/${activeItem.ugmYear} — ${activeItem.sourceName}`
+                    : 'Nenhuma feição selecionada'}
+                </span>
+              </div>
+              <div className="text-slate-600 font-mono">
+                Coords: {activeItem ? activeItem.metrics.coordsText : '—'}
+              </div>
+              <div className="text-slate-600">
+                {activeItem
+                  ? activeItem.metrics.areaHa > 0
+                    ? `Área: ${activeItem.metrics.areaHa.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ha`
+                    : 'Tipo: Ponto Georreferenciado'
+                  : 'Área: —'}
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* RIGHT: 4-STEP WORKFLOW */}
+        <section className="lg:col-span-6 xl:col-span-5 flex flex-col bg-[#F4F6F9] lg:max-h-[calc(100vh-58px)]">
+          <nav className="bg-white border-b border-[#DDE3EA] px-2 pt-2 flex items-center gap-1 overflow-x-auto shrink-0">
+            {(
+              [
+                ['input', `1. Entrada & Lote (${queue.length})`],
+                ['triage', '2. Triagem'],
+                ['history', '3. Ocupação'],
+                ['report', '4. Relatório'],
+              ] as Array<[TabKey, string]>
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                onClick={() => setActiveTab(key)}
+                className={`px-3 py-2 text-xs font-semibold rounded-t-md border-b-2 whitespace-nowrap transition ${
+                  activeTab === key
+                    ? 'border-[#0079C1] text-[#0F3D5E] bg-sky-50/60'
+                    : 'border-transparent text-slate-500 hover:text-slate-800'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </nav>
+
+          <div className="flex-1 overflow-y-auto p-3.5 space-y-3.5">
+            {/* TAB 1: INPUT & BATCH */}
+            {activeTab === 'input' && (
+              <>
+                <div className="bg-white rounded-lg border border-[#DDE3EA] p-3.5 shadow-sm">
+                  <h2 className="text-xs font-bold uppercase tracking-wider text-[#0F3D5E] mb-2 flex items-center gap-1.5">
+                    <UploadCloud className="w-4 h-4 text-[#0079C1]" />
+                    Importar Arquivos Geoespaciais (Múltiplos ou Multi-feições)
+                  </h2>
+                  <label className="block border-2 border-dashed border-slate-300 hover:border-[#0079C1] rounded-lg p-3 text-center cursor-pointer bg-slate-50/70 transition">
+                    <p className="text-xs font-medium text-slate-700">
+                      Arraste ou clique para enviar <strong>KML, KMZ, GeoJSON ou Shapefile (.zip)</strong>
+                    </p>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      Cada ponto ou polígono vira automaticamente um relatório independente na fila.
+                    </p>
+                    <input
+                      type="file"
+                      multiple
+                      accept=".kml,.kmz,.geojson,.json,.zip"
+                      className="hidden"
+                      onChange={(e) => {
+                        void handleUploadFiles(e.target.files)
+                        e.target.value = ''
+                      }}
+                    />
+                  </label>
+
+                  <div className="mt-3 pt-3 border-t border-slate-200">
+                    <div className="flex items-center justify-between mb-1.5 gap-2">
+                      <label className="text-xs font-semibold text-slate-700">
+                        Ou digitar coordenadas (1 por linha):
+                      </label>
+                      <div className="flex items-center gap-1.5">
+                        <select
+                          value={coordCrs}
+                          onChange={(e) => setCoordCrs(e.target.value as 'wgs84' | 'utm23s')}
+                          className="text-[11px] border border-slate-300 rounded px-1.5 py-0.5 bg-white"
+                        >
+                          <option value="wgs84">Lat, Lon (WGS84)</option>
+                          <option value="utm23s">UTM 23S (SIRGAS 2000)</option>
+                        </select>
+                        <select
+                          value={coordBuffer}
+                          onChange={(e) => setCoordBuffer(Number(e.target.value))}
+                          className="text-[11px] border border-slate-300 rounded px-1.5 py-0.5 bg-white"
+                        >
+                          <option value={0}>Ponto exato</option>
+                          <option value={50}>Raio 50 m</option>
+                          <option value={100}>Raio 100 m</option>
+                        </select>
+                      </div>
+                    </div>
+                    <textarea
+                      rows={2}
+                      value={coordText}
+                      onChange={(e) => setCoordText(e.target.value)}
+                      placeholder={'-15.726071, -47.829749\n-15.728500, -47.831200'}
+                      className="w-full text-xs font-mono border border-slate-300 rounded p-2 focus:outline-none focus:border-[#0079C1]"
+                    />
+                    <div className="mt-1.5 flex justify-end">
+                      <button
+                        onClick={handleAddCoordinates}
+                        className="inline-flex items-center gap-1 px-3 py-1 rounded text-xs font-semibold bg-[#0F3D5E] text-white hover:bg-[#173C46]"
+                      >
+                        <Plus className="w-3.5 h-3.5" /> Adicionar à Fila
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Batch Sequential Metadata */}
+                <div className="bg-white rounded-lg border border-[#DDE3EA] p-3.5 shadow-sm">
+                  <div className="flex items-center justify-between mb-2">
+                    <h2 className="text-xs font-bold uppercase tracking-wider text-[#0F3D5E] flex items-center gap-1.5">
+                      <Hash className="w-4 h-4 text-[#0079C1]" />
+                      Numeração Sequencial & Dados do Lote
+                    </h2>
+                    <button
+                      onClick={handleApplySequence}
+                      className="text-[11px] font-semibold text-[#0079C1] hover:underline"
+                    >
+                      Aplicar a toda a fila
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
+                    <div>
+                      <label className="block text-[10px] font-semibold text-slate-500">N.º UGM Inicial</label>
+                      <input
+                        type="number"
+                        value={batchStartNum}
+                        onChange={(e) => setBatchStartNum(e.target.value)}
+                        className="w-full border border-slate-300 rounded px-2 py-1 text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-semibold text-slate-500">Ano</label>
+                      <input
+                        value={batchYear}
+                        onChange={(e) => setBatchYear(e.target.value)}
+                        className="w-full border border-slate-300 rounded px-2 py-1 text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-semibold text-slate-500">Data</label>
+                      <input
+                        value={batchDate}
+                        onChange={(e) => setBatchDate(e.target.value)}
+                        className="w-full border border-slate-300 rounded px-2 py-1 text-xs"
+                      />
+                    </div>
+                    <div className="col-span-2 sm:col-span-3">
+                      <label className="block text-[10px] font-semibold text-slate-500">Processo SEI</label>
+                      <input
+                        value={batchSei}
+                        onChange={(e) => setBatchSei(e.target.value)}
+                        className="w-full border border-slate-300 rounded px-2 py-1 text-xs"
+                      />
+                    </div>
+                    <div className="col-span-2 sm:col-span-3">
+                      <label className="block text-[10px] font-semibold text-slate-500">Endereço Base</label>
+                      <input
+                        value={batchAddress}
+                        onChange={(e) => setBatchAddress(e.target.value)}
+                        className="w-full border border-slate-300 rounded px-2 py-1 text-xs"
+                      />
+                    </div>
+                    <div className="col-span-2">
+                      <label className="block text-[10px] font-semibold text-slate-500">Responsável Técnico</label>
+                      <input
+                        value={batchAuthor}
+                        onChange={(e) => setBatchAuthor(e.target.value)}
+                        className="w-full border border-slate-300 rounded px-2 py-1 text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-semibold text-slate-500">Matrícula</label>
+                      <input
+                        value={batchReg}
+                        onChange={(e) => setBatchReg(e.target.value)}
+                        className="w-full border border-slate-300 rounded px-2 py-1 text-xs"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                {/* Queue List */}
+                <div className="bg-white rounded-lg border border-[#DDE3EA] p-3.5 shadow-sm">
+                  <div className="flex items-center justify-between gap-2 mb-2">
+                    <h2 className="text-xs font-bold uppercase tracking-wider text-[#0F3D5E]">
+                      Fila de Áreas / Pontos ({queue.length})
+                    </h2>
+                    <div className="flex items-center gap-2">
+                      <button
+                        onClick={() => {
+                          setQueue([])
+                          setActiveId(null)
+                        }}
+                        className="text-[11px] text-rose-600 hover:underline font-medium"
+                      >
+                        Limpar
+                      </button>
+                      <button
+                        onClick={() => void handleRunBatchInterference()}
+                        disabled={queue.length === 0 || !!busyMessage}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded text-xs font-semibold bg-[#00897B] text-white hover:bg-[#007568] disabled:opacity-50"
+                      >
+                        <Play className="w-3.5 h-3.5" /> Rodar Análise em Lote
+                      </button>
+                    </div>
+                  </div>
+
+                  {queue.length === 0 ? (
+                    <p className="text-xs text-slate-500 italic py-4 text-center">
+                      Desenhe no WebMap, importe arquivos KML/GeoJSON/SHP ou cole coordenadas acima.
+                    </p>
+                  ) : (
+                    <div className="space-y-1.5 max-h-60 overflow-y-auto">
+                      {queue.map((item) => {
+                        const active = item.id === activeId
+                        const selCount = item.interferences.filter((i) => i.selected).length
+                        return (
+                          <div
+                            key={item.id}
+                            onClick={() => setActiveId(item.id)}
+                            className={`flex items-center justify-between gap-2 p-2 rounded border cursor-pointer transition ${
+                              active
+                                ? 'bg-sky-50 border-[#0079C1]'
+                                : 'bg-slate-50/70 border-slate-200 hover:bg-slate-100'
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <div className="text-xs font-bold text-[#0F3D5E] truncate">
+                                UGM {item.ugmNumber}/{item.ugmYear} • {item.address}
+                              </div>
+                              <div className="text-[10px] text-slate-500 truncate">
+                                {item.sourceName} •{' '}
+                                {item.metrics.areaHa > 0 ? `${item.metrics.areaHa.toFixed(2)} ha` : 'Ponto'}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {item.analyzed ? (
+                                <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-100 text-emerald-800">
+                                  {selCount} camadas
+                                </span>
+                              ) : (
+                                <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-amber-100 text-amber-800">
+                                  Pendente
+                                </span>
+                              )}
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  setQueue((prev) => prev.filter((q) => q.id !== item.id))
+                                  if (activeId === item.id) setActiveId(null)
+                                }}
+                                className="p-1 text-slate-400 hover:text-rose-600"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+
+            {/* TAB 2: TRIAGE */}
+            {activeTab === 'triage' && (
+              <div className="bg-white rounded-lg border border-[#DDE3EA] p-3.5 shadow-sm space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-xs font-bold uppercase tracking-wider text-[#0F3D5E] flex items-center gap-1.5">
+                      <Layers className="w-4 h-4 text-[#0079C1]" />
+                      Triagem Prévia de Interferências
+                    </h2>
+                    <p className="text-[11px] text-slate-500">
+                      Selecione apenas as camadas que devem entrar nos mapas e textos do relatório.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      onClick={handleApplyTriageToBatch}
+                      className="px-2.5 py-1 rounded text-[11px] font-semibold bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-300"
+                    >
+                      Aplicar ao Lote
+                    </button>
+                    <button
+                      onClick={() => void handleCaptureMaps(false)}
+                      disabled={!activeItem?.analyzed || !!busyMessage}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-semibold bg-[#0079C1] text-white hover:bg-[#0066a3] disabled:opacity-50"
+                    >
+                      <Camera className="w-3.5 h-3.5" /> Capturar Item
+                    </button>
+                    {queue.length > 1 && (
+                      <button
+                        onClick={() => void handleCaptureMaps(true)}
+                        disabled={!!busyMessage}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-semibold bg-[#00897B] text-white hover:bg-[#007568] disabled:opacity-50"
+                      >
+                        <Camera className="w-3.5 h-3.5" /> Capturar Lote
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {!activeItem || !activeItem.analyzed ? (
+                  <p className="text-xs text-slate-500 italic py-6 text-center">
+                    Execute "Rodar Análise em Lote" na Aba 1 para consultar as camadas do WebMap.
+                  </p>
+                ) : activeItem.interferences.length === 0 ? (
+                  <p className="text-xs text-slate-600 bg-amber-50 border border-amber-200 rounded p-3">
+                    Nenhuma sobreposição encontrada nas {layerCount} camadas consultadas para esta área.
+                  </p>
+                ) : (
+                  <div className="space-y-3">
+                    {groupMeta.map((g) => {
+                      const list = activeItem.interferences.filter((i) => i.group === g.key)
+                      if (list.length === 0) return null
+                      return (
+                        <div key={g.key} className="rounded-lg border border-slate-200 overflow-hidden">
+                          <div className="px-3 py-1.5 bg-slate-100 border-b border-slate-200 flex items-center justify-between">
+                            <span className="text-xs font-bold text-[#0F3D5E]">{g.label}</span>
+                            <button
+                              onClick={() => {
+                                const allSel = list.every((i) => i.selected)
+                                updateActiveItem((it) => ({
+                                  ...it,
+                                  interferences: it.interferences.map((inf) =>
+                                    inf.group === g.key ? { ...inf, selected: !allSel } : inf
+                                  ),
+                                }))
+                              }}
+                              className="text-[11px] font-semibold text-[#0079C1] hover:underline"
+                            >
+                              Alternar grupo
+                            </button>
+                          </div>
+                          <div className="divide-y divide-slate-100">
+                            {list.map((inf) => (
+                              <label
+                                key={inf.id}
+                                className="flex items-start gap-2.5 p-2.5 hover:bg-slate-50 cursor-pointer"
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={inf.selected}
+                                  onChange={(e) =>
+                                    updateActiveItem((it) => ({
+                                      ...it,
+                                      interferences: it.interferences.map((x) =>
+                                        x.id === inf.id ? { ...x, selected: e.target.checked } : x
+                                      ),
+                                    }))
+                                  }
+                                  className="mt-0.5 rounded text-[#0079C1]"
+                                />
+                                <div className="min-w-0 flex-1">
+                                  <div className="text-xs font-semibold text-slate-800 flex items-center gap-1.5">
+                                    <span>{inf.layerName}</span>
+                                    {inf.mapImageDataUrl && (
+                                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                                    )}
+                                  </div>
+                                  <div className="text-[11px] text-slate-600">{inf.findingText}</div>
+                                  <div className="text-[10px] text-slate-400 truncate">{inf.detailText}</div>
+                                </div>
+                              </label>
+                            ))}
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* TAB 3: OCCUPANCY HISTORY */}
+            {activeTab === 'history' && (
+              <div className="bg-white rounded-lg border border-[#DDE3EA] p-3.5 shadow-sm space-y-3">
+                <h2 className="text-xs font-bold uppercase tracking-wider text-[#0F3D5E] flex items-center gap-1.5">
+                  <History className="w-4 h-4 text-[#0079C1]" />
+                  Histórico de Ocupações (Google Earth Pro)
+                </h2>
+                {!activeItem ? (
+                  <p className="text-xs text-slate-500 italic py-4 text-center">
+                    Selecione um item na fila para editar o histórico de edificações.
+                  </p>
+                ) : (
+                  <>
+                    <div className="flex items-center gap-2">
+                      <label className="text-[11px] font-semibold text-slate-600">Ano padrão:</label>
+                      <select
+                        value={uploadHistYear}
+                        onChange={(e) => setUploadHistYear(e.target.value)}
+                        className="text-xs border border-slate-300 rounded px-2 py-0.5 bg-white"
+                      >
+                        <option value="auto">Detectar do nome (ex.: 2024)</option>
+                        {['2018', '2019', '2020', '2021', '2022', '2023', '2024', '2025', '2026'].map((y) => (
+                          <option key={y} value={y}>
+                            {y}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <label className="block border-2 border-dashed border-slate-300 hover:border-[#0079C1] rounded-lg p-2.5 text-center cursor-pointer bg-slate-50">
+                      <p className="text-xs font-medium text-slate-700">
+                        Arraste ou clique para enviar prints anuais do Google Earth Pro (.png / .jpg)
+                      </p>
+                      <input
+                        type="file"
+                        multiple
+                        accept="image/*"
+                        className="hidden"
+                        onChange={(e) => {
+                          void handleUploadHistImages(e.target.files)
+                          e.target.value = ''
+                        }}
+                      />
+                    </label>
+
+                    {activeItem.histImages.length > 0 && (
+                      <div className="grid grid-cols-3 sm:grid-cols-4 gap-2">
+                        {activeItem.histImages.map((img, idx) => (
+                          <div key={idx} className="border border-slate-200 rounded overflow-hidden bg-slate-900">
+                            <img src={img.dataUrl} alt={img.label} className="w-full h-20 object-cover" />
+                            <div className="bg-black/75 text-white text-[10px] px-1.5 py-0.5 flex justify-between">
+                              <span>Ano {img.year}</span>
+                              <button
+                                onClick={() =>
+                                  updateActiveItem((it) => ({
+                                    ...it,
+                                    histImages: it.histImages.filter((_, i) => i !== idx),
+                                  }))
+                                }
+                                className="text-rose-300"
+                              >
+                                ×
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold text-[#0F3D5E]">Tabela de Edificações</span>
+                      <button
+                        onClick={() =>
+                          updateActiveItem((it) => ({
+                            ...it,
+                            occupancy: [
+                              ...it.occupancy,
+                              {
+                                year: (it.occupancy[it.occupancy.length - 1]?.year || 2025) + 1,
+                                added: 0,
+                                removed: 0,
+                                total: 0,
+                              },
+                            ],
+                          }))
+                        }
+                        className="text-[11px] font-semibold text-[#0079C1] hover:underline"
+                      >
+                        + Adicionar Ano
+                      </button>
+                    </div>
+
+                    <div className="overflow-x-auto border border-slate-200 rounded">
+                      <table className="w-full text-xs text-center">
+                        <thead className="bg-[#00897B] text-white">
+                          <tr>
+                            <th className="py-1.5 px-2">Ano</th>
+                            <th className="py-1.5 px-2">Novas</th>
+                            <th className="py-1.5 px-2">Removidas</th>
+                            <th className="py-1.5 px-2">Total</th>
+                            <th className="py-1.5 px-1" />
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200 bg-white">
+                          {activeItem.occupancy.map((row, idx) => (
+                            <tr key={idx}>
+                              {(['year', 'added', 'removed', 'total'] as const).map((field) => (
+                                <td key={field} className="p-1">
+                                  <input
+                                    type="number"
+                                    value={row[field]}
+                                    onChange={(e) => {
+                                      const val = parseInt(e.target.value || '0', 10)
+                                      updateActiveItem((it) => ({
+                                        ...it,
+                                        occupancy: it.occupancy.map((r, i) =>
+                                          i === idx ? { ...r, [field]: val } : r
+                                        ),
+                                      }))
+                                    }}
+                                    className="w-16 text-center border border-slate-200 rounded py-0.5 text-xs"
+                                  />
+                                </td>
+                              ))}
+                              <td className="p-1">
+                                <button
+                                  onClick={() =>
+                                    updateActiveItem((it) => ({
+                                      ...it,
+                                      occupancy: it.occupancy.filter((_, i) => i !== idx),
+                                    }))
+                                  }
+                                  className="text-rose-500 text-xs px-1"
+                                >
+                                  ×
+                                </button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+
+                    {/* Clean SVG Bar Chart */}
+                    <div className="border border-slate-200 rounded p-2.5 bg-white">
+                      <div className="text-[11px] font-bold text-center text-slate-700 mb-2">
+                        Evolução do Número de Edificações por Ano
+                      </div>
+                      <div className="flex items-end justify-around gap-2 h-36 pt-4 px-2">
+                        {activeItem.occupancy.map((row, idx) => {
+                          const maxVal = Math.max(1, ...activeItem.occupancy.map((r) => r.total))
+                          const pct = Math.round((row.total / maxVal) * 100)
+                          const colors = ['#440154', '#3e4989', '#26828e', '#35b779', '#6ece58', '#d99b26']
+                          return (
+                            <div key={idx} className="flex-1 flex flex-col items-center gap-1 h-full justify-end">
+                              <span className="text-[10px] font-bold text-slate-700">{row.total}</span>
+                              <div
+                                className="w-full max-w-10 rounded-t transition-all"
+                                style={{
+                                  height: `${Math.max(4, pct)}%`,
+                                  backgroundColor: colors[idx % colors.length],
+                                }}
+                              />
+                              <span className="text-[10px] text-slate-600">{row.year}</span>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+
+            {/* TAB 4: REPORT PREVIEW & EXPORT */}
+            {activeTab === 'report' && (
+              <div className="space-y-3.5">
+                <div className="bg-white rounded-lg border border-[#DDE3EA] p-3 shadow-sm flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs">
+                    <span className="font-bold text-[#0F3D5E]">
+                      {activeItem ? `UGM ${activeItem.ugmNumber}/${activeItem.ugmYear}` : 'Nenhum item'}
+                    </span>
+                    <span className="block text-[11px] text-slate-500">
+                      Textos sublinhados são editáveis; camadas são carregadas automaticamente.
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      disabled={!activeItem}
+                      onClick={async () => {
+                        if (!activeItem) return
+                        const blob = await buildDocxBlob(activeItem, LOGO_URL)
+                        downloadBlob(blob, `UGM_${activeItem.ugmNumber}_${activeItem.ugmYear}.docx`)
+                        notify('Word (.docx) exportado!')
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded text-xs font-semibold bg-[#0F3D5E] text-white hover:bg-[#173C46] disabled:opacity-50"
+                    >
+                      <FileText className="w-3.5 h-3.5" /> Word
+                    </button>
+                    <button
+                      disabled={!activeItem}
+                      onClick={async () => {
+                        if (!activeItem || !reportRootRef.current) return
+                        setBusyMessage('Gerando PDF...')
+                        try {
+                          await exportReportPdf(
+                            reportRootRef.current,
+                            `UGM_${activeItem.ugmNumber}_${activeItem.ugmYear}.pdf`
+                          )
+                          notify('PDF exportado!')
+                        } finally {
+                          setBusyMessage('')
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded text-xs font-semibold bg-rose-700 text-white hover:bg-rose-800 disabled:opacity-50"
+                    >
+                      <FileDown className="w-3.5 h-3.5" /> PDF
+                    </button>
+                    <button
+                      disabled={!activeItem}
+                      onClick={async () => {
+                        if (!activeItem || !reportRootRef.current) return
+                        await exportReportPng(
+                          reportRootRef.current,
+                          `UGM_${activeItem.ugmNumber}_${activeItem.ugmYear}_Pag1.png`
+                        )
+                        notify('PNG exportado!')
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded text-xs font-semibold bg-[#0079C1] text-white hover:bg-[#0066a3] disabled:opacity-50"
+                    >
+                      <ImageIcon className="w-3.5 h-3.5" /> PNG
+                    </button>
+                    <button
+                      disabled={queue.length === 0}
+                      onClick={async () => {
+                        setBusyMessage(`Empacotando ${queue.length} relatórios Word...`)
+                        try {
+                          await exportBatchDocxZip(queue, LOGO_URL)
+                          notify('Lote ZIP baixado!')
+                        } finally {
+                          setBusyMessage('')
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded text-xs font-semibold bg-[#00897B] text-white hover:bg-[#007568] disabled:opacity-50"
+                    >
+                      <Archive className="w-3.5 h-3.5" /> Lote ZIP
+                    </button>
+                    <button
+                      disabled={!runtimeRef.current || !activeItem}
+                      onClick={async () => {
+                        if (!runtimeRef.current || !activeItem) return
+                        setBusyMessage('Enviando ao DF_Legal_Printer_Service_V5...')
+                        try {
+                          const url = await exportEnterprisePrintPdf(
+                            runtimeRef.current,
+                            settings,
+                            `UGM ${activeItem.ugmNumber}/${activeItem.ugmYear}`
+                          )
+                          window.open(url, '_blank', 'noopener,noreferrer')
+                        } catch {
+                          notify('Erro no serviço de impressão ArcGIS. Use o botão PDF local.')
+                        } finally {
+                          setBusyMessage('')
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded text-xs font-semibold bg-slate-700 text-white hover:bg-slate-800 disabled:opacity-50"
+                      title="Imprimir mapa atual via DF_Legal_Printer_Service_V5"
+                    >
+                      <Printer className="w-3.5 h-3.5" /> Print ArcGIS
+                    </button>
+                  </div>
+                </div>
+
+                {!activeItem ? (
+                  <div className="bg-white rounded-lg border border-slate-200 p-8 text-center text-xs text-slate-500">
+                    Adicione uma área e rode a análise para visualizar o relatório UGM.
+                  </div>
+                ) : (
+                  <div ref={reportRootRef} className="space-y-4">
+                    {/* PÁGINA 1 */}
+                    <div className="report-sheet p-3 text-[11px] rounded">
+                      <table className="w-full border-collapse border border-black">
+                        <tbody>
+                          <tr>
+                            <td colSpan={2} className="border border-black p-1.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-2">
+                                  <img src={LOGO_URL} alt="DF Legal" className="h-9 w-auto object-contain" />
+                                  <div className="leading-tight">
+                                    <div className="text-[10px]">
+                                      Secretaria de Estado de Proteção da Ordem Urbanística do Distrito Federal
+                                    </div>
+                                    <div className="text-[10px] underline">
+                                      Unidade de Geoprocessamento e Monitoramento – UGMON
+                                    </div>
+                                    <div className="font-bold text-xs mt-0.5">
+                                      RELATÓRIO DE CARACTERIZAÇÃO DE ÁREA DE FISCALIZAÇÃO N.º UGM{' '}
+                                      <span
+                                        contentEditable
+                                        suppressContentEditableWarning
+                                        onBlur={(e) =>
+                                          updateActiveItem((it) => ({
+                                            ...it,
+                                            ugmNumber: e.currentTarget.textContent?.trim() || it.ugmNumber,
+                                          }))
+                                        }
+                                        className="editable-field"
+                                      >
+                                        {activeItem.ugmNumber}
+                                      </span>
+                                      /{activeItem.ugmYear}
+                                    </div>
+                                  </div>
+                                </div>
+                                <div className="text-right font-bold text-[10px] shrink-0 border-l border-black pl-2">
+                                  <div
+                                    contentEditable
+                                    suppressContentEditableWarning
+                                    onBlur={(e) =>
+                                      updateActiveItem((it) => ({
+                                        ...it,
+                                        date: e.currentTarget.textContent?.trim() || it.date,
+                                      }))
+                                    }
+                                    className="editable-field"
+                                  >
+                                    {activeItem.date}
+                                  </div>
+                                  <div
+                                    contentEditable
+                                    suppressContentEditableWarning
+                                    onBlur={(e) =>
+                                      updateActiveItem((it) => ({
+                                        ...it,
+                                        seiProcess: e.currentTarget.textContent?.trim() || it.seiProcess,
+                                      }))
+                                    }
+                                    className="editable-field mt-1"
+                                  >
+                                    {activeItem.seiProcess}
+                                  </div>
+                                </div>
+                              </div>
+                              <div className="mt-1 pt-1 border-t border-slate-300 font-bold text-[11px]">
+                                Endereço:{' '}
+                                <span
+                                  contentEditable
+                                  suppressContentEditableWarning
+                                  onBlur={(e) =>
+                                    updateActiveItem((it) => ({
+                                      ...it,
+                                      address: e.currentTarget.textContent?.trim() || it.address,
+                                    }))
+                                  }
+                                  className="editable-field"
+                                >
+                                  {activeItem.address}
+                                </span>
+                              </div>
+                            </td>
+                          </tr>
+                          <tr>
+                            <td className="border border-black p-2 align-top w-[58%]">
+                              <div className="font-bold text-[11px] mb-1">MAPA 1: SITUAÇÃO</div>
+                              <div className="border border-slate-300 bg-slate-100 h-56 flex items-center justify-center overflow-hidden mb-2">
+                                {activeItem.situationMapDataUrl ? (
+                                  <img
+                                    src={activeItem.situationMapDataUrl}
+                                    alt="Mapa 1 Situação"
+                                    className="w-full h-full object-cover"
+                                  />
+                                ) : (
+                                  <span className="text-[10px] text-slate-500 p-4 text-center">
+                                    Clique em <strong>Capturar Item</strong> na Aba 2 para gerar o Mapa 1 diretamente do WebMap.
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[10px] space-y-0.5">
+                                <div>
+                                  Área de Monitoramento:{' '}
+                                  <strong>
+                                    {activeItem.metrics.areaHa > 0
+                                      ? `${activeItem.metrics.areaHa.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ha`
+                                      : 'Ponto'}
+                                  </strong>
+                                </div>
+                                <div>
+                                  Coordenadas: <span className="font-mono">{activeItem.metrics.coordsText}</span>
+                                </div>
+                              </div>
+                            </td>
+                            <td className="border border-black p-2 align-top w-[42%] space-y-2">
+                              {groupMeta.slice(0, 3).map((g) => {
+                                const list = activeItem.interferences.filter(
+                                  (i) => i.group === g.key && i.selected
+                                )
+                                return (
+                                  <div key={g.key} className="locked-layer-badge p-1.5 rounded-r">
+                                    <div className="font-bold text-[10px] uppercase">{g.label}:</div>
+                                    <ul className="list-disc pl-3.5 text-[10px] space-y-0.5">
+                                      {list.length > 0 ? (
+                                        list.map((i) => <li key={i.id}>{i.findingText}</li>)
+                                      ) : (
+                                        <li className="italic text-slate-500">Sem interferência selecionada.</li>
+                                      )}
+                                    </ul>
+                                  </div>
+                                )
+                              })}
+                              <div>
+                                <div className="font-bold text-[10px] mb-1">PERFIL DA OCUPAÇÃO:</div>
+                                <table className="w-full border-collapse border border-slate-400 text-[9px] text-center">
+                                  <thead className="bg-[#00897B] text-white">
+                                    <tr>
+                                      <th className="border border-slate-300 px-1">Ano</th>
+                                      <th className="border border-slate-300 px-1">Novas</th>
+                                      <th className="border border-slate-300 px-1">Remov.</th>
+                                      <th className="border border-slate-300 px-1">Total</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody>
+                                    {activeItem.occupancy.map((r, i) => (
+                                      <tr key={i}>
+                                        <td className="border border-slate-300 px-1">{r.year}</td>
+                                        <td className="border border-slate-300 px-1">{r.added}</td>
+                                        <td className="border border-slate-300 px-1">{r.removed}</td>
+                                        <td className="border border-slate-300 px-1 font-bold">{r.total}</td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            </td>
+                          </tr>
+                        </tbody>
+                      </table>
+                      <div className="text-center text-[9px] text-slate-600 mt-1.5">
+                        Relatório UGM nº {activeItem.ugmNumber}/{activeItem.ugmYear} – Pág. 1
+                      </div>
+                    </div>
+
+                    {/* MAPAS INDIVIDUAIS */}
+                    {activeItem.interferences
+                      .filter((i) => i.selected)
+                      .map((inf, idx) => (
+                        <div key={inf.id} className="report-sheet p-3 text-[11px] rounded">
+                          <div className="border border-black">
+                            <div className="bg-[#BDD7EE] border-b border-black px-2 py-1 font-bold text-[11px]">
+                              MAPA {idx + 2} — {inf.layerName}: {inf.findingText}
+                            </div>
+                            <div className="p-2">
+                              <div className="h-52 bg-slate-100 border border-slate-300 flex items-center justify-center overflow-hidden">
+                                {inf.mapImageDataUrl ? (
+                                  <img
+                                    src={inf.mapImageDataUrl}
+                                    alt={inf.layerName}
+                                    className="w-full h-full object-cover"
+                                  />
+                                ) : (
+                                  <span className="text-[10px] text-slate-500">
+                                    Aguardando captura automática do WebMap.
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-center text-[10px] mt-1.5">
+                                Fonte: {inf.source}. Acessado em {activeItem.date}
+                              </div>
+                            </div>
+                          </div>
+                          <div className="text-center text-[9px] text-slate-600 mt-1.5">
+                            Relatório UGM nº {activeItem.ugmNumber}/{activeItem.ugmYear} – Pág. {idx + 2}
+                          </div>
+                        </div>
+                      ))}
+
+                    {/* OBSERVAÇÕES E ASSINATURA */}
+                    <div className="report-sheet p-4 text-[11px] rounded space-y-3">
+                      <div className="border border-black">
+                        <div className="bg-[#BDD7EE] border-b border-black px-2 py-1 font-bold">OBSERVAÇÕES:</div>
+                        <div className="p-3 space-y-2.5 leading-relaxed">
+                          <p
+                            contentEditable
+                            suppressContentEditableWarning
+                            onBlur={(e) =>
+                              updateActiveItem((it) => ({
+                                ...it,
+                                introText: e.currentTarget.textContent || '',
+                              }))
+                            }
+                            className="editable-field"
+                          >
+                            {activeItem.introText}
+                          </p>
+                          <p
+                            contentEditable
+                            suppressContentEditableWarning
+                            onBlur={(e) =>
+                              updateActiveItem((it) => ({
+                                ...it,
+                                conclusionText: e.currentTarget.textContent || '',
+                              }))
+                            }
+                            className="editable-field whitespace-pre-line"
+                          >
+                            {activeItem.conclusionText}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="text-center pt-2">
+                        <div>Em {activeItem.date}</div>
+                        <div className="font-bold mt-2">
+                          <span
+                            contentEditable
+                            suppressContentEditableWarning
+                            onBlur={(e) =>
+                              updateActiveItem((it) => ({
+                                ...it,
+                                author: e.currentTarget.textContent || it.author,
+                              }))
+                            }
+                            className="editable-field"
+                          >
+                            {activeItem.author}
+                          </span>
+                        </div>
+                        <div
+                          contentEditable
+                          suppressContentEditableWarning
+                          onBlur={(e) =>
+                            updateActiveItem((it) => ({
+                              ...it,
+                              role: e.currentTarget.textContent || it.role,
+                            }))
+                          }
+                          className="editable-field"
+                        >
+                          {activeItem.role}
+                        </div>
+                        <div>
+                          Matrícula n.º{' '}
+                          <span
+                            contentEditable
+                            suppressContentEditableWarning
+                            onBlur={(e) =>
+                              updateActiveItem((it) => ({
+                                ...it,
+                                reg: e.currentTarget.textContent || it.reg,
+                              }))
+                            }
+                            className="editable-field"
+                          >
+                            {activeItem.reg}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </section>
+      </main>
+
+      {/* MODAL: PORTAL SETTINGS */}
+      {showPortalModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl border border-slate-200 max-w-lg w-full p-5 shadow-2xl space-y-3 text-xs">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-2">
+              <h3 className="text-sm font-bold text-[#0F3D5E]">Configuração ArcGIS Enterprise — DF Legal</h3>
+              <button onClick={() => setShowPortalModal(false)}>
+                <X className="w-4 h-4 text-slate-500" />
+              </button>
+            </div>
+            <div className="space-y-2">
+              <div>
+                <label className="block font-semibold text-slate-700 mb-0.5">Portal URL</label>
+                <input
+                  value={settings.portalUrl}
+                  onChange={(e) => setSettings({ ...settings, portalUrl: e.target.value })}
+                  className="w-full border border-slate-300 rounded px-2.5 py-1.5"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-0.5">WebMap Item ID</label>
+                  <input
+                    value={settings.webMapId}
+                    onChange={(e) => setSettings({ ...settings, webMapId: e.target.value })}
+                    className="w-full border border-slate-300 rounded px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-0.5">OAuth Client ID</label>
+                  <input
+                    value={settings.oauthClientId}
+                    onChange={(e) => setSettings({ ...settings, oauthClientId: e.target.value })}
+                    className="w-full border border-slate-300 rounded px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 mb-0.5">Print Service URL</label>
+                <input
+                  value={settings.printServiceUrl}
+                  onChange={(e) => setSettings({ ...settings, printServiceUrl: e.target.value })}
+                  className="w-full border border-slate-300 rounded px-2.5 py-1.5 font-mono text-[11px]"
+                />
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-200">
+              <button
+                onClick={() => setShowPortalModal(false)}
+                className="px-3 py-1.5 rounded bg-slate-100 font-medium text-slate-700"
+              >
+                Cancelar
+              </button>
+              <button
+                onClick={handleSavePortalSettings}
+                className="px-3.5 py-1.5 rounded bg-[#0079C1] font-semibold text-white"
+              >
+                Salvar e Reconectar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: HELP */}
+      {showHelpModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl border border-slate-200 max-w-lg w-full p-5 shadow-2xl space-y-3 text-xs">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-2">
+              <h3 className="text-sm font-bold text-[#0F3D5E]">Guia Rápido — UGM Automático</h3>
+              <button onClick={() => setShowHelpModal(false)}>
+                <X className="w-4 h-4 text-slate-500" />
+              </button>
+            </div>
+            <ol className="list-decimal pl-4 space-y-1.5 text-slate-700">
+              <li>Ao abrir, faça login com sua conta ArcGIS Enterprise da DF Legal para carregar o WebMap oficial.</li>
+              <li>Na <strong>Aba 1</strong>, desenhe no mapa, importe arquivos KML/KMZ/GeoJSON/SHP ou cole coordenadas, configure o número inicial do UGM e clique em <strong>Rodar Análise em Lote</strong>.</li>
+              <li>Na <strong>Aba 2</strong>, desmarque as camadas irrelevantes e clique em <strong>Capturar Item</strong> ou <strong>Capturar Lote</strong> para gerar todos os mapas automaticamente com a simbologia oficial.</li>
+              <li>Na <strong>Aba 3</strong>, anexe os prints anuais do Google Earth Pro e preencha a tabela de edificações.</li>
+              <li>Na <strong>Aba 4</strong>, revise apenas os textos editáveis e baixe em Word (.docx), PDF, PNG ou Lote ZIP.</li>
+            </ol>
+            <div className="flex justify-end">
+              <button
+                onClick={() => setShowHelpModal(false)}
+                className="px-4 py-1.5 rounded bg-[#0F3D5E] text-white font-semibold"
+              >
+                Entendi
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TOAST */}
+      {toast && (
+        <div className="fixed bottom-4 right-4 z-50 bg-[#0F3D5E] text-white text-xs font-medium px-4 py-2.5 rounded-lg shadow-xl border border-sky-400/30">
+          {toast}
+        </div>
+      )}
+    </div>
+  )
+}
