@@ -1,6 +1,6 @@
 import JSZip from 'jszip'
 import { jsPDF } from 'jspdf'
-import type { UgmQueueItem } from '@/types/ugm'
+import { sortInterferencesOfficial, type UgmQueueItem } from '@/types/ugm'
 
 function xmlEsc(str: string | number): string {
   return String(str ?? '')
@@ -163,7 +163,7 @@ export async function buildDocxBlob(item: UgmQueueItem, logoUrl: string): Promis
   const urbList = item.interferences.filter((i) => i.group === 'urbanistica' && i.selected)
   const ambList = item.interferences.filter((i) => i.group === 'ambiental' && i.selected)
   const otherList = item.interferences.filter((i) => i.group === 'outras' && i.selected)
-  const selectedAll = item.interferences.filter((i) => i.selected)
+  const selectedAll = sortInterferencesOfficial(item.interferences.filter((i) => i.selected))
 
   const mapPagesXml = selectedAll
     .map((inf, idx) => {
@@ -187,8 +187,9 @@ export async function buildDocxBlob(item: UgmQueueItem, logoUrl: string): Promis
 
   const histPagesXml = item.histImages
     .map((h, idx) => {
-      const ext = h.dataUrl.includes('image/png') ? 'png' : 'jpeg'
-      const rid = addImage(h.dataUrl, ext)
+      const imgSrc = h.annotatedDataUrl || h.dataUrl
+      const ext = imgSrc.includes('image/png') ? 'png' : 'jpeg'
+      const rid = addImage(imgSrc, ext)
       return (
         `<w:p><w:r><w:br w:type="page"/></w:r></w:p>` +
         p(`MAPA HISTÓRICO ${idx + 1} — IMAGEM DE SATÉLITE (Google Earth Pro) ANO: ${h.year}`, true, 22) +
@@ -417,7 +418,7 @@ export async function exportReportPdf(item: UgmQueueItem, logoUrl: string) {
 
   // ===== PAGES 2..N: INTERFERENCE MAPS =====
   let pageNum = 1
-  const selectedAll = item.interferences.filter((i) => i.selected)
+  const selectedAll = sortInterferencesOfficial(item.interferences.filter((i) => i.selected))
   for (let i = 0; i < selectedAll.length; i++) {
     const inf = selectedAll[i]
     doc.addPage()
@@ -466,8 +467,9 @@ export async function exportReportPdf(item: UgmQueueItem, logoUrl: string) {
     doc.setTextColor(15, 23, 42)
     doc.text(`IMAGEM DE SATÉLITE (Google Earth Pro) — ANO: ${h.year}`, m + 3, m + 7)
     try {
-      const fmt = h.dataUrl.includes('image/png') ? 'PNG' : 'JPEG'
-      doc.addImage(h.dataUrl, fmt, m + 15, m + 15, pageW - 2 * m - 30, 158)
+      const imgSrc = h.annotatedDataUrl || h.dataUrl
+      const fmt = imgSrc.includes('image/png') ? 'PNG' : 'JPEG'
+      doc.addImage(imgSrc, fmt, m + 15, m + 15, pageW - 2 * m - 30, 158)
     } catch {
       // ignore
     }
