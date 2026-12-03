@@ -12,6 +12,7 @@ import * as webMercatorUtils from '@arcgis/core/geometry/support/webMercatorUtil
 import SimpleFillSymbol from '@arcgis/core/symbols/SimpleFillSymbol'
 import SimpleLineSymbol from '@arcgis/core/symbols/SimpleLineSymbol'
 import SimpleMarkerSymbol from '@arcgis/core/symbols/SimpleMarkerSymbol'
+import TextSymbol from '@arcgis/core/symbols/TextSymbol'
 import SketchViewModel from '@arcgis/core/widgets/Sketch/SketchViewModel'
 import ScaleBar from '@arcgis/core/widgets/ScaleBar'
 import Expand from '@arcgis/core/widgets/Expand'
@@ -285,6 +286,18 @@ export async function createUgmMapRuntime(
   }
 }
 
+const QUEUE_POLY_SYMBOL = new SimpleFillSymbol({
+  color: [245, 158, 11, 0.16],
+  outline: new SimpleLineSymbol({ color: [217, 119, 6, 1], width: 2 }),
+})
+
+const QUEUE_POINT_SYMBOL = new SimpleMarkerSymbol({
+  style: 'circle',
+  color: [245, 158, 11, 0.92],
+  size: 10,
+  outline: new SimpleLineSymbol({ color: [255, 255, 255, 1], width: 1.8 }),
+})
+
 export async function showFeatureOnArcGISView(
   runtime: UgmMapRuntime,
   feature: SimpleGeoJSONFeature | null
@@ -302,6 +315,78 @@ export async function showFeatureOnArcGISView(
       await runtime.view.goTo({ target: geom, zoom: 17 }, { animate: false })
     } else if (geom.extent) {
       await runtime.view.goTo(geom.extent.expand(1.6), { animate: false })
+    }
+  } catch {
+    // ignore animation abort
+  }
+}
+
+/**
+ * Renders ALL items in the queue on the ArcGIS MapView simultaneously
+ * (active item in red, remaining items in amber + UGM number labels).
+ */
+export async function showQueueOnArcGISView(
+  runtime: UgmMapRuntime,
+  queue: UgmQueueItem[],
+  activeId: string | null,
+  fitAll = false
+) {
+  runtime.aoiLayer.removeAll()
+  if (queue.length === 0) return
+
+  const allGeoms: Array<Point | Polygon> = []
+  let activeGeom: Point | Polygon | null = null
+
+  for (const item of queue) {
+    const isActive = item.id === activeId
+    const geom = geojsonToArcGISGeometry(item.feature)
+    allGeoms.push(geom)
+    if (isActive) activeGeom = geom
+
+    const sym =
+      geom.type === 'point'
+        ? isActive
+          ? AOI_POINT_SYMBOL
+          : QUEUE_POINT_SYMBOL
+        : isActive
+        ? AOI_POLY_SYMBOL
+        : QUEUE_POLY_SYMBOL
+
+    runtime.aoiLayer.add(
+      new Graphic({
+        geometry: geom,
+        symbol: sym,
+      })
+    )
+
+    // Small UGM badge label above each point/polygon centroid
+    const labelPt = new Point({
+      longitude: item.metrics.lon,
+      latitude: item.metrics.lat,
+      spatialReference: { wkid: 4326 },
+    })
+    runtime.aoiLayer.add(
+      new Graphic({
+        geometry: labelPt,
+        symbol: new TextSymbol({
+          text: `UGM ${item.ugmNumber}`,
+          color: isActive ? '#FFFFFF' : '#0F172A',
+          haloColor: isActive ? '#DC2626' : '#FEF3C7',
+          haloSize: 2,
+          yoffset: 13,
+          font: { size: 9.5, weight: 'bold', family: 'Arial' },
+        }),
+      })
+    )
+  }
+
+  try {
+    if (fitAll || !activeGeom) {
+      await runtime.view.goTo(allGeoms, { animate: true, duration: 400 })
+    } else if (activeGeom.type === 'point') {
+      await runtime.view.goTo({ target: activeGeom, zoom: 17 }, { animate: true, duration: 350 })
+    } else if (activeGeom.extent) {
+      await runtime.view.goTo(activeGeom.extent.expand(1.6), { animate: true, duration: 350 })
     }
   } catch {
     // ignore animation abort

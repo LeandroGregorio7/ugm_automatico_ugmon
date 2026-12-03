@@ -1,4 +1,6 @@
 import JSZip from 'jszip'
+import type { GeometryMetrics, SimpleGeoJSONFeature } from '@/types/ugm'
+
 function loadBrowserShp(): Promise<(buf: ArrayBuffer) => Promise<any>> {
   const w = window as unknown as { shp?: (buf: ArrayBuffer) => Promise<any> }
   if (w.shp) return Promise.resolve(w.shp)
@@ -10,7 +12,6 @@ function loadBrowserShp(): Promise<(buf: ArrayBuffer) => Promise<any>> {
     document.head.appendChild(s)
   })
 }
-import type { GeometryMetrics, SimpleGeoJSONFeature } from '@/types/ugm'
 
 export function uid(prefix = 'ugm'): string {
   return `${prefix}_${Math.random().toString(36).slice(2, 9)}`
@@ -50,7 +51,12 @@ export function utm23sToLatLon(easting: number, northing: number): [number, numb
   return [(lat * 180) / Math.PI, (lon * 180) / Math.PI]
 }
 
-export function createPointBuffer(lon: number, lat: number, radiusMeters: number, props: Record<string, unknown> = {}): SimpleGeoJSONFeature {
+export function createPointBuffer(
+  lon: number,
+  lat: number,
+  radiusMeters: number,
+  props: Record<string, unknown> = {}
+): SimpleGeoJSONFeature {
   const km = radiusMeters / 1000
   const steps = 28
   const dLat = km / 111.32
@@ -90,7 +96,7 @@ export function computeGeometryMetrics(feature: SimpleGeoJSONFeature): GeometryM
       const [lon1, lat1] = ring[i]
       const [lon2, lat2] = ring[i + 1]
       sum +=
-        ((lon2 - lon1) * Math.PI) / 180 *
+        (((lon2 - lon1) * Math.PI) / 180) *
         (2 + Math.sin((lat1 * Math.PI) / 180) + Math.sin((lat2 * Math.PI) / 180))
     }
     totalArea += Math.abs((sum * R * R) / 2)
@@ -116,6 +122,17 @@ export function computeGeometryMetrics(feature: SimpleGeoJSONFeature): GeometryM
   }
 }
 
+export function extractFeatureAddress(props: Record<string, unknown> | undefined): string {
+  if (!props) return ''
+  const preferredKeys = ['endereço', 'endereco', 'address', 'logradouro', 'local', 'name', 'nome', 'titulo', 'descrição', 'descricao']
+  const entries = Object.entries(props)
+  for (const pk of preferredKeys) {
+    const hit = entries.find(([k, v]) => k.trim().toLowerCase() === pk && v !== null && v !== undefined && String(v).trim() !== '')
+    if (hit) return String(hit[1]).trim()
+  }
+  return ''
+}
+
 export function parseKMLText(kmlText: string): SimpleGeoJSONFeature[] {
   const parser = new DOMParser()
   const xml = parser.parseFromString(kmlText, 'text/xml')
@@ -123,52 +140,95 @@ export function parseKMLText(kmlText: string): SimpleGeoJSONFeature[] {
   const features: SimpleGeoJSONFeature[] = []
 
   placemarks.forEach((pm, idx) => {
+    const props: Record<string, unknown> = {}
     const nameEl = pm.getElementsByTagName('name')[0]
-    const name = nameEl?.textContent?.trim() || `Feição KML ${idx + 1}`
-    const polyEl = pm.getElementsByTagName('Polygon')[0]
-    const ptEl = pm.getElementsByTagName('Point')[0]
+    if (nameEl?.textContent?.trim()) props.name = nameEl.textContent.trim()
 
-    if (polyEl) {
-      const coordsEl = polyEl.getElementsByTagName('coordinates')[0]
-      if (coordsEl?.textContent) {
-        const pts = coordsEl.textContent
-          .trim()
-          .split(/\s+/)
-          .map((s) => {
-            const [lon, lat] = s.split(',').map(Number)
-            return [lon, lat]
-          })
-          .filter((p) => !Number.isNaN(p[0]) && !Number.isNaN(p[1]))
-        if (pts.length >= 3) {
-          const first = pts[0]
-          const last = pts[pts.length - 1]
-          if (first[0] !== last[0] || first[1] !== last[1]) pts.push([...first])
-          features.push({
-            type: 'Feature',
-            properties: { name },
-            geometry: { type: 'Polygon', coordinates: [pts] },
-          })
+    // Extract QGIS/Google Earth <SimpleData name="..."> and <Data name="..."><value>
+    Array.from(pm.getElementsByTagName('SimpleData')).forEach((sd) => {
+      const k = sd.getAttribute('name')
+      if (k && sd.textContent?.trim()) props[k.trim()] = sd.textContent.trim()
+    })
+    Array.from(pm.getElementsByTagName('Data')).forEach((d) => {
+      const k = d.getAttribute('name')
+      const v = d.getElementsByTagName('value')[0]?.textContent?.trim()
+      if (k && v) props[k.trim()] = v
+    })
+
+    if (!props.name) {
+      props.name = extractFeatureAddress(props) || `Feição KML ${idx + 1}`
+    }
+
+    const polys = Array.from(pm.getElementsByTagName('Polygon'))
+    const pts = Array.from(pm.getElementsByTagName('Point'))
+
+    if (polys.length > 0) {
+      polys.forEach((polyEl) => {
+        const coordsEl = polyEl.getElementsByTagName('coordinates')[0]
+        if (coordsEl?.textContent) {
+          const ring = coordsEl.textContent
+            .trim()
+            .split(/\s+/)
+            .map((s) => {
+              const [lon, lat] = s.split(',').map(Number)
+              return [lon, lat]
+            })
+            .filter((p) => !Number.isNaN(p[0]) && !Number.isNaN(p[1]))
+          if (ring.length >= 3) {
+            const first = ring[0]
+            const last = ring[ring.length - 1]
+            if (first[0] !== last[0] || first[1] !== last[1]) ring.push([...first])
+            features.push({
+              type: 'Feature',
+              properties: { ...props },
+              geometry: { type: 'Polygon', coordinates: [ring] },
+            })
+          }
         }
-      }
-    } else if (ptEl) {
-      const coordsEl = ptEl.getElementsByTagName('coordinates')[0]
-      if (coordsEl?.textContent) {
-        const [lon, lat] = coordsEl.textContent.trim().split(',').map(Number)
-        if (!Number.isNaN(lon) && !Number.isNaN(lat)) {
-          features.push({
-            type: 'Feature',
-            properties: { name },
-            geometry: { type: 'Point', coordinates: [lon, lat] },
-          })
+      })
+    } else if (pts.length > 0) {
+      pts.forEach((ptEl) => {
+        const coordsEl = ptEl.getElementsByTagName('coordinates')[0]
+        if (coordsEl?.textContent) {
+          const [lon, lat] = coordsEl.textContent.trim().split(',').map(Number)
+          if (!Number.isNaN(lon) && !Number.isNaN(lat)) {
+            features.push({
+              type: 'Feature',
+              properties: { ...props },
+              geometry: { type: 'Point', coordinates: [lon, lat] },
+            })
+          }
         }
-      }
+      })
     }
   })
 
   return features
 }
 
-export async function parseUploadedGeoFiles(fileList: FileList | File[]): Promise<Array<{ feature: SimpleGeoJSONFeature; sourceName: string }>> {
+function normalizeGeoJSONFeature(f: any, sourceName: string, out: Array<{ feature: SimpleGeoJSONFeature; sourceName: string }>) {
+  if (!f?.geometry) return
+  const props = (f.properties || {}) as Record<string, unknown>
+  const gType = f.geometry.type
+  if (gType === 'Point' || gType === 'Polygon' || gType === 'MultiPolygon') {
+    out.push({ feature: { type: 'Feature', properties: props, geometry: f.geometry }, sourceName })
+  } else if (gType === 'MultiPoint' && Array.isArray(f.geometry.coordinates)) {
+    f.geometry.coordinates.forEach((coord: [number, number], idx: number) => {
+      out.push({
+        feature: {
+          type: 'Feature',
+          properties: { ...props, name: extractFeatureAddress(props) || `Ponto ${idx + 1}` },
+          geometry: { type: 'Point', coordinates: coord },
+        },
+        sourceName,
+      })
+    })
+  }
+}
+
+export async function parseUploadedGeoFiles(
+  fileList: FileList | File[]
+): Promise<Array<{ feature: SimpleGeoJSONFeature; sourceName: string }>> {
   const parsed: Array<{ feature: SimpleGeoJSONFeature; sourceName: string }> = []
   const files = Array.from(fileList)
 
@@ -177,11 +237,7 @@ export async function parseUploadedGeoFiles(fileList: FileList | File[]): Promis
     if (ext === 'geojson' || ext === 'json') {
       const raw = JSON.parse(await file.text())
       const list = raw.type === 'FeatureCollection' ? raw.features : [raw]
-      for (const f of list) {
-        if (f?.geometry && ['Point', 'Polygon', 'MultiPolygon'].includes(f.geometry.type)) {
-          parsed.push({ feature: f as SimpleGeoJSONFeature, sourceName: file.name })
-        }
-      }
+      for (const f of list) normalizeGeoJSONFeature(f, file.name, parsed)
     } else if (ext === 'kml') {
       const feats = parseKMLText(await file.text())
       feats.forEach((feature) => parsed.push({ feature, sourceName: file.name }))
@@ -198,11 +254,7 @@ export async function parseUploadedGeoFiles(fileList: FileList | File[]): Promis
       const geojson = await shpParser(await file.arrayBuffer())
       const collections = Array.isArray(geojson) ? geojson : [geojson]
       for (const col of collections) {
-        for (const f of col.features || []) {
-          if (f?.geometry && ['Point', 'Polygon', 'MultiPolygon'].includes(f.geometry.type)) {
-            parsed.push({ feature: f as unknown as SimpleGeoJSONFeature, sourceName: file.name })
-          }
-        }
+        for (const f of col.features || []) normalizeGeoJSONFeature(f, file.name, parsed)
       }
     }
   }
