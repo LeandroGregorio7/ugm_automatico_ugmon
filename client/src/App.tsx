@@ -30,11 +30,12 @@ import {
   captureNativeLayerMaps,
   createUgmMapRuntime,
   runSpatialInterference,
-  showFeatureOnArcGISView,
+  showQueueOnArcGISView,
   type UgmMapRuntime,
 } from '@/lib/arcgis-ugm'
 import {
   computeGeometryMetrics,
+  extractFeatureAddress,
   createPointBuffer,
   parseUploadedGeoFiles,
   uid,
@@ -136,13 +137,9 @@ export default function App() {
     indexOffset: number
   ): UgmQueueItem => {
     const start = parseInt(batchStartNum || '1', 10)
-    const propName = String(
-      feature.properties?.name || feature.properties?.NOME || feature.properties?.endereco || ''
-    ).trim()
+    const propAddr = extractFeatureAddress(feature.properties)
     const metrics = computeGeometryMetrics(feature)
-    const address = propName
-      ? `${propName} — ${batchAddress}`
-      : `${batchAddress} (Área ${indexOffset + 1})`
+    const address = propAddr || `${batchAddress} (Área ${indexOffset + 1})`
     const ugmNum = String(start + indexOffset)
     return {
       id: uid('item'),
@@ -219,10 +216,10 @@ export default function App() {
   }, [])
 
   useEffect(() => {
-    if (runtimeRef.current && activeItem) {
-      void showFeatureOnArcGISView(runtimeRef.current, activeItem.feature)
+    if (runtimeRef.current) {
+      void showQueueOnArcGISView(runtimeRef.current, queue, activeId, false)
     }
-  }, [activeId])
+  }, [activeId, queue])
 
   // Auto-sync Tab 1 batch header metadata (UGM number, year, date, SEI, author, reg) to all queue items immediately
   useEffect(() => {
@@ -268,7 +265,17 @@ export default function App() {
         return
       }
       enqueueFeatures(parsed)
-      notify(`${parsed.length} feição(ões) adicionada(s) à fila.`)
+      if (parsed.length > 1 && runtimeRef.current) {
+        window.setTimeout(() => {
+          if (runtimeRef.current) {
+            setQueue((cur) => {
+              void showQueueOnArcGISView(runtimeRef.current!, cur, cur[cur.length - 1]?.id || null, true)
+              return cur
+            })
+          }
+        }, 120)
+      }
+      notify(`${parsed.length} feição(ões) adicionada(s) à fila e exibidas no mapa.`)
     } catch {
       notify('Erro ao ler arquivo geoespacial. Verifique se é KML, KMZ, GeoJSON ou SHP (.zip).')
     }
@@ -396,6 +403,9 @@ export default function App() {
           }
         })
       )
+      if (runtimeRef.current) {
+        void showQueueOnArcGISView(runtimeRef.current, queue, activeId, false)
+      }
       notify(`Mapas oficiais capturados para ${targets.length} relatório(s)!`)
       setActiveTab('report')
     } finally {
@@ -645,9 +655,20 @@ export default function App() {
             </div>
 
             <div className="flex items-center gap-1.5">
+              {queue.length > 1 && (
+                <button
+                  onClick={() =>
+                    runtimeRef.current && void showQueueOnArcGISView(runtimeRef.current, queue, activeId, true)
+                  }
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded text-xs font-medium bg-amber-50 text-amber-900 border border-amber-300 hover:bg-amber-100"
+                  title="Enquadrar todos os pontos/polígonos da fila no mapa"
+                >
+                  Ver Todos ({queue.length})
+                </button>
+              )}
               <button
                 onClick={() =>
-                  runtimeRef.current && activeItem && void showFeatureOnArcGISView(runtimeRef.current, activeItem.feature)
+                  runtimeRef.current && void showQueueOnArcGISView(runtimeRef.current, queue, activeId, false)
                 }
                 className="inline-flex items-center gap-1 px-2 py-1 rounded text-xs font-medium bg-white border border-slate-300 hover:bg-slate-100"
                 title="Centralizar na feição ativa"
