@@ -23,12 +23,13 @@ import * as print from '@arcgis/core/rest/print'
 import OAuthInfo from '@arcgis/core/identity/OAuthInfo'
 import esriId from '@arcgis/core/identity/IdentityManager'
 import * as reactiveUtils from '@arcgis/core/core/reactiveUtils'
-import type {
-  InterferenceGroup,
-  InterferenceResult,
-  PortalSettings,
-  SimpleGeoJSONFeature,
-  UgmQueueItem,
+import {
+  sortInterferencesOfficial,
+  type InterferenceGroup,
+  type InterferenceResult,
+  type PortalSettings,
+  type SimpleGeoJSONFeature,
+  type UgmQueueItem,
 } from '@/types/ugm'
 import { uid } from './geo-utils'
 
@@ -77,6 +78,7 @@ export function classifyLayerGroup(title: string, parentTitle = ''): Interferenc
     text.includes('ambient') ||
     text.includes('apa') ||
     text.includes('app') ||
+    text.includes('arie') ||
     text.includes('sisdia') ||
     text.includes('sema') ||
     text.includes('ibram') ||
@@ -84,13 +86,17 @@ export function classifyLayerGroup(title: string, parentTitle = ''): Interferenc
     text.includes('parque') ||
     text.includes('hidro') ||
     text.includes('nascente') ||
-    text.includes('curso')
+    text.includes('curso') ||
+    text.includes('revis') ||
+    text.includes('ecológ') ||
+    text.includes('ecolog')
   ) {
     return 'ambiental'
   }
   if (
     text.includes('fundi') ||
     text.includes('terracap') ||
+    text.includes('terrageo') ||
     text.includes('incra') ||
     text.includes('sigef') ||
     text.includes('etr') ||
@@ -103,12 +109,15 @@ export function classifyLayerGroup(title: string, parentTitle = ''): Interferenc
   if (
     text.includes('urban') ||
     text.includes('pdot') ||
+    text.includes('geoportal') ||
+    text.includes('seduh') ||
     text.includes('zoneamento') ||
     text.includes('etu') ||
     text.includes('aris') ||
     text.includes('arine') ||
     text.includes('lote') ||
     text.includes('diur') ||
+    text.includes('luos') ||
     text.includes('parcelamento') ||
     text.includes('imóveis') ||
     text.includes('ra ') ||
@@ -154,20 +163,20 @@ export function geojsonToArcGISGeometry(feature: SimpleGeoJSONFeature): Point | 
     })
   }
   const rings =
-    g.type === 'Polygon'
-      ? g.coordinates
-      : g.coordinates.flatMap((poly) => poly)
+    g.type === 'Polygon' ? g.coordinates : g.coordinates.flatMap((poly) => poly)
   return new Polygon({
     rings,
     spatialReference: { wkid: 4326 },
   })
 }
 
-export function arcGISGeometryToGeoJSON(geometry: __esri.Geometry, name = 'Desenho em Tela'): SimpleGeoJSONFeature | null {
-  const wgs84 =
-    geometry.spatialReference?.isWebMercator
-      ? webMercatorUtils.webMercatorToGeographic(geometry)
-      : geometry
+export function arcGISGeometryToGeoJSON(
+  geometry: __esri.Geometry,
+  name = 'Desenho em Tela'
+): SimpleGeoJSONFeature | null {
+  const wgs84 = geometry.spatialReference?.isWebMercator
+    ? webMercatorUtils.webMercatorToGeographic(geometry)
+    : geometry
 
   if (wgs84.type === 'point') {
     const pt = wgs84 as Point
@@ -276,7 +285,10 @@ export async function createUgmMapRuntime(
   }
 }
 
-export async function showFeatureOnArcGISView(runtime: UgmMapRuntime, feature: SimpleGeoJSONFeature | null) {
+export async function showFeatureOnArcGISView(
+  runtime: UgmMapRuntime,
+  feature: SimpleGeoJSONFeature | null
+) {
   runtime.aoiLayer.removeAll()
   if (!feature) return
   const geom = geojsonToArcGISGeometry(feature)
@@ -287,25 +299,97 @@ export async function showFeatureOnArcGISView(runtime: UgmMapRuntime, feature: S
   runtime.aoiLayer.add(graphic)
   try {
     if (geom.type === 'point') {
-      await runtime.view.goTo({ target: geom, zoom: 17 }, { animate: true, duration: 400 })
+      await runtime.view.goTo({ target: geom, zoom: 17 }, { animate: false })
     } else if (geom.extent) {
-      await runtime.view.goTo(geom.extent.expand(1.6), { animate: true, duration: 400 })
+      await runtime.view.goTo(geom.extent.expand(1.6), { animate: false })
     }
   } catch {
     // ignore animation abort
   }
 }
 
-function summarizeAttributes(attrs: Record<string, unknown>, layerTitle: string): { finding: string; detail: string } {
+/**
+ * Extracts the exact class color and legend label from the FeatureLayer's real ArcGIS Renderer
+ * matching the intersected feature's attributes.
+ */
+function resolveLegendFromRenderer(
+  layer: FeatureLayer,
+  attrs: Record<string, unknown>
+): { legendColor: string; legendLabel: string } {
+  const renderer = layer.renderer as unknown as Record<string, any> | null | undefined
+  const colorToCss = (c: any): string => {
+    if (!c) return '#0079C1'
+    if (typeof c.toCss === 'function') return c.toCss(true)
+    if (Array.isArray(c) && c.length >= 3) {
+      const a = c.length >= 4 ? (c[3] > 1 ? c[3] / 255 : c[3]) : 0.85
+      return `rgba(${c[0]}, ${c[1]}, ${c[2]}, ${a})`
+    }
+    return '#0079C1'
+  }
+
+  if (!renderer) return { legendColor: '#0079C1', legendLabel: layer.title || '' }
+
+  if (renderer.type === 'simple' && renderer.symbol) {
+    return {
+      legendColor: colorToCss(renderer.symbol.color || renderer.symbol.outline?.color),
+      legendLabel: renderer.label || layer.title || '',
+    }
+  }
+
+  if (renderer.type === 'unique-value' && Array.isArray(renderer.uniqueValueInfos)) {
+    const field = renderer.field as string | undefined
+    const rawVal = field ? attrs[field] : undefined
+    const match = renderer.uniqueValueInfos.find(
+      (info: any) => String(info.value ?? '').toLowerCase() === String(rawVal ?? '').toLowerCase()
+    )
+    if (match) {
+      return {
+        legendColor: colorToCss(match.symbol?.color || match.symbol?.outline?.color),
+        legendLabel: match.label || String(match.value || layer.title || ''),
+      }
+    }
+    if (renderer.defaultSymbol) {
+      return {
+        legendColor: colorToCss(renderer.defaultSymbol.color),
+        legendLabel: renderer.defaultLabel || layer.title || '',
+      }
+    }
+  }
+
+  if (renderer.type === 'class-breaks' && Array.isArray(renderer.classBreakInfos)) {
+    const field = renderer.field as string | undefined
+    const numVal = field ? Number(attrs[field]) : NaN
+    const match = renderer.classBreakInfos.find(
+      (info: any) => !Number.isNaN(numVal) && numVal >= info.minValue && numVal <= info.maxValue
+    )
+    if (match) {
+      return {
+        legendColor: colorToCss(match.symbol?.color),
+        legendLabel: match.label || layer.title || '',
+      }
+    }
+  }
+
+  return { legendColor: '#0079C1', legendLabel: layer.title || '' }
+}
+
+function summarizeAttributes(
+  attrs: Record<string, unknown>,
+  layerTitle: string,
+  legendLabel: string
+): {
+  finding: string
+  detail: string
+  cleanAttributes: Array<{ key: string; value: string }>
+} {
   const skip = [
     'objectid', 'fid', 'gid', 'id', 'globalid', 'shape',
     'st_area', 'st_length', 'shape_length', 'shape_area',
-    'area_calculada', 'area_max', 'pu_tipo',
+    'area_calculada', 'area_max', 'pu_tipo', 'cod_cor_padrao',
   ]
   const preferred = [
-    'zona', 'subzona', 'legenda_padrao', 'sit_fundiaria',
-    'fazenda', 'nome', 'macrozona', 'pu_projeto',
-    'pu_end_cart', 'sigla', 'descricao',
+    'sit_fundiaria', 'fazenda', 'macrozona', 'zona', 'subzona',
+    'legenda_padrao', 'nome', 'pu_projeto', 'pu_end_cart', 'sigla', 'descricao', 'tipo',
   ]
 
   const entries = Object.entries(attrs).filter(
@@ -317,19 +401,26 @@ function summarizeAttributes(attrs: Record<string, unknown>, layerTitle: string)
       !skip.some((s) => s.length > 3 && k.toLowerCase().includes(s))
   )
 
-  const best = preferred
+  const bestValues = preferred
     .map((p) => entries.find(([k]) => k.toLowerCase() === p || k.toLowerCase().includes(p)))
     .filter((x): x is [string, unknown] => Boolean(x))
     .slice(0, 2)
     .map(([, v]) => String(v).trim())
 
-  const label = best.length > 0 ? best.join(' — ') : entries[0]?.[1] ? String(entries[0][1]).trim() : ''
+  const uniqueBest = Array.from(new Set(bestValues))
+  const label =
+    uniqueBest.length > 0
+      ? uniqueBest.join(' — ')
+      : legendLabel && legendLabel !== layerTitle
+      ? legendLabel
+      : entries[0]?.[1]
+      ? String(entries[0][1]).trim()
+      : ''
+
   const finding = label ? `Incide em ${layerTitle}: ${label}` : `Incide em ${layerTitle}`
-  const detail = entries
-    .slice(0, 5)
-    .map(([k, v]) => `${k}: ${String(v)}`)
-    .join(' | ')
-  return { finding, detail }
+  const cleanAttributes = entries.slice(0, 6).map(([key, v]) => ({ key, value: String(v).trim() }))
+  const detail = cleanAttributes.map((a) => `${a.key}: ${a.value}`).join(' | ')
+  return { finding, detail, cleanAttributes }
 }
 
 export async function runSpatialInterference(
@@ -350,7 +441,12 @@ export async function runSpatialInterference(
       const res = await item.layer.queryFeatures(query)
       if (res.features.length > 0) {
         const firstAttrs = (res.features[0].attributes || {}) as Record<string, unknown>
-        const { finding, detail } = summarizeAttributes(firstAttrs, item.title)
+        const { legendColor, legendLabel } = resolveLegendFromRenderer(item.layer, firstAttrs)
+        const { finding, detail, cleanAttributes } = summarizeAttributes(
+          firstAttrs,
+          item.title,
+          legendLabel
+        )
         results.push({
           id: uid('inf'),
           layerId: item.id,
@@ -358,8 +454,11 @@ export async function runSpatialInterference(
           layerName: item.title,
           findingText: finding,
           detailText: detail || `${res.features.length} registro(s) intersectado(s)`,
+          attributes: cleanAttributes,
+          legendColor,
+          legendLabel,
           featureCount: res.features.length,
-          source: `ArcGIS Enterprise DF Legal — ${item.groupTitle}`,
+          source: `Monitora-DF / ${item.groupTitle}`,
           selected: true,
           mapImageDataUrl: '',
         })
@@ -370,19 +469,122 @@ export async function runSpatialInterference(
   })
 
   await Promise.all(tasks)
-  return results
+  return sortInterferencesOfficial(results)
 }
 
-async function waitForViewIdle(view: MapView, timeoutMs = 4500) {
+function nextFrames(count = 2): Promise<void> {
+  return new Promise((resolve) => {
+    let left = count
+    const tick = () => {
+      if (--left <= 0) resolve()
+      else requestAnimationFrame(tick)
+    }
+    requestAnimationFrame(tick)
+  })
+}
+
+async function waitForLayerRender(view: MapView, layer: FeatureLayer | null) {
+  // Give ArcGIS WebGL pipeline time to kick off tile/feature refresh before checking .updating
+  await new Promise((r) => setTimeout(r, 420))
   try {
-    await Promise.race([
-      reactiveUtils.whenOnce(() => !view.updating),
-      new Promise((resolve) => setTimeout(resolve, timeoutMs)),
-    ])
+    if (layer) {
+      const lv = await view.whenLayerView(layer)
+      await Promise.race([
+        reactiveUtils.whenOnce(() => !lv.updating && !view.updating),
+        new Promise((r) => setTimeout(r, 6500)),
+      ])
+    } else {
+      await Promise.race([
+        reactiveUtils.whenOnce(() => !view.updating),
+        new Promise((r) => setTimeout(r, 5000)),
+      ])
+    }
   } catch {
-    // fallback timeout
+    // fallback
   }
-  await new Promise((resolve) => setTimeout(resolve, 250))
+  await nextFrames(3)
+  await new Promise((r) => setTimeout(r, 300))
+}
+
+/**
+ * Composites an official-style legend + attribute popup card onto the top-right corner
+ * of the captured ArcGIS screenshot (matching DF Legal UGM PDF standard).
+ */
+async function compositeLegendCard(
+  shotDataUrl: string,
+  inf: InterferenceResult
+): Promise<string> {
+  return new Promise((resolve) => {
+    const img = new Image()
+    img.onload = () => {
+      const canvas = document.createElement('canvas')
+      canvas.width = img.width
+      canvas.height = img.height
+      const ctx = canvas.getContext('2d')
+      if (!ctx) {
+        resolve(shotDataUrl)
+        return
+      }
+      ctx.drawImage(img, 0, 0)
+
+      const attrs = inf.attributes && inf.attributes.length > 0 ? inf.attributes.slice(0, 5) : []
+      const cardW = Math.min(390, Math.round(img.width * 0.34))
+      const rowH = 22
+      const cardH = 66 + attrs.length * rowH + 14
+      const x = img.width - cardW - 18
+      const y = 18
+
+      // Drop shadow & white card
+      ctx.save()
+      ctx.shadowColor = 'rgba(15, 23, 42, 0.35)'
+      ctx.shadowBlur = 12
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.96)'
+      ctx.fillRect(x, y, cardW, cardH)
+      ctx.restore()
+
+      // Card header bar (DF Legal Navy)
+      ctx.fillStyle = '#0F3D5E'
+      ctx.fillRect(x, y, cardW, 30)
+      ctx.fillStyle = '#FFFFFF'
+      ctx.font = 'bold 13px Arial, sans-serif'
+      ctx.fillText(inf.layerName.slice(0, 44), x + 10, y + 20)
+
+      // Legend swatch + class label
+      ctx.fillStyle = inf.legendColor || '#0079C1'
+      ctx.fillRect(x + 10, y + 40, 18, 14)
+      ctx.strokeStyle = '#334155'
+      ctx.lineWidth = 1
+      ctx.strokeRect(x + 10, y + 40, 18, 14)
+
+      ctx.fillStyle = '#0F172A'
+      ctx.font = 'bold 12px Arial, sans-serif'
+      ctx.fillText((inf.legendLabel || inf.layerName).slice(0, 42), x + 36, y + 51)
+
+      // Divider
+      ctx.strokeStyle = '#E2E8F0'
+      ctx.beginPath()
+      ctx.moveTo(x + 10, y + 62)
+      ctx.lineTo(x + cardW - 10, y + 62)
+      ctx.stroke()
+
+      // Attribute rows
+      let ry = y + 80
+      for (const attr of attrs) {
+        ctx.fillStyle = '#475569'
+        ctx.font = 'bold 11px Arial, sans-serif'
+        ctx.fillText(`${attr.key}:`, x + 10, ry)
+        ctx.fillStyle = '#0F172A'
+        ctx.font = '11px Arial, sans-serif'
+        const valStr = attr.value.length > 34 ? attr.value.slice(0, 33) + '…' : attr.value
+        ctx.fillText(valStr, x + 118, ry)
+        ry += rowH
+      }
+
+      resolve(canvas.toDataURL('image/jpeg', 0.91))
+    }
+    img.onerror = () => resolve(shotDataUrl)
+    img.src = shotDataUrl
+  })
 }
 
 export async function captureNativeLayerMaps(
@@ -390,48 +592,53 @@ export async function captureNativeLayerMaps(
   item: UgmQueueItem,
   onProgress?: (msg: string) => void
 ): Promise<{ situationMapDataUrl: string; layerImages: Record<string, string> }> {
-  const { view, operationalLayers } = runtime
+  const { view, webMap, operationalLayers } = runtime
   const savedVisibility = new Map<Layer, boolean>()
 
-  const remember = (layer: Layer) => {
-    if (!savedVisibility.has(layer)) savedVisibility.set(layer, layer.visible)
+  const hideAllOperational = () => {
+    webMap.layers.forEach((l) => {
+      if (l.id === 'ugm-aoi-layer') return
+      if (!savedVisibility.has(l)) savedVisibility.set(l, l.visible)
+      l.visible = false
+    })
+    operationalLayers.forEach((op) => {
+      if (!savedVisibility.has(op.layer)) savedVisibility.set(op.layer, op.layer.visible)
+      op.layer.visible = false
+      op.parents.forEach((p) => {
+        if (!savedVisibility.has(p)) savedVisibility.set(p, p.visible)
+        p.visible = false
+      })
+    })
   }
-
-  operationalLayers.forEach((op) => {
-    remember(op.layer)
-    op.parents.forEach(remember)
-  })
 
   try {
     await showFeatureOnArcGISView(runtime, item.feature)
 
-    operationalLayers.forEach((op) => {
-      op.layer.visible = false
-    })
+    // 1. MAPA 1: SITUAÇÃO (only basemap + red AOI polygon)
+    hideAllOperational()
     onProgress?.(`Capturando Mapa 1 (Situação) — UGM ${item.ugmNumber}/${item.ugmYear}...`)
-    await waitForViewIdle(view)
+    await waitForLayerRender(view, null)
     const sitShot = await view.takeScreenshot({ format: 'jpg', quality: 92, width: 1280, height: 780 })
 
+    // 2. Capture each selected layer strictly in OFFICIAL ORDER (Fundiária → Urbanística → Ambiental → Outras)
     const layerImages: Record<string, string> = {}
-    const selected = item.interferences.filter((i) => i.selected)
+    const orderedSelected = sortInterferencesOfficial(item.interferences.filter((i) => i.selected))
 
-    for (let idx = 0; idx < selected.length; idx++) {
-      const inf = selected[idx]
+    for (let idx = 0; idx < orderedSelected.length; idx++) {
+      const inf = orderedSelected[idx]
       const target = operationalLayers.find((op) => op.id === inf.layerId)
       if (!target) continue
 
-      operationalLayers.forEach((op) => {
-        op.layer.visible = false
-      })
+      hideAllOperational()
       target.parents.forEach((p) => {
         p.visible = true
       })
       target.layer.visible = true
 
-      onProgress?.(`Capturando Mapa ${idx + 2}/${selected.length + 1}: ${inf.layerName}...`)
-      await waitForViewIdle(view)
-      const shot = await view.takeScreenshot({ format: 'jpg', quality: 90, width: 1280, height: 780 })
-      layerImages[inf.id] = shot.dataUrl
+      onProgress?.(`Capturando Mapa ${idx + 2}/${orderedSelected.length + 1}: ${inf.layerName}...`)
+      await waitForLayerRender(view, target.layer)
+      const shot = await view.takeScreenshot({ format: 'jpg', quality: 91, width: 1280, height: 780 })
+      layerImages[inf.id] = await compositeLegendCard(shot.dataUrl, inf)
     }
 
     return {
@@ -445,19 +652,30 @@ export async function captureNativeLayerMaps(
   }
 }
 
-export async function exportEnterprisePrintPdf(runtime: UgmMapRuntime, settings: PortalSettings, title: string): Promise<string> {
-  const template = new PrintTemplate({
-    format: 'pdf',
-    layout: settings.layoutName as PrintTemplate['layout'],
-    layoutOptions: {
-      titleText: title,
-      authorText: 'DF Legal — UGMON',
-    },
-  })
-  const params = new PrintParameters({
-    view: runtime.view,
-    template,
-  })
-  const result = await print.execute(settings.printServiceUrl, params)
-  return result.url
+export async function exportEnterprisePrintPdf(
+  runtime: UgmMapRuntime,
+  settings: PortalSettings,
+  title: string
+): Promise<string> {
+  const tryLayout = async (layout: string) => {
+    const template = new PrintTemplate({
+      format: 'pdf',
+      layout: layout as PrintTemplate['layout'],
+      layoutOptions: {
+        titleText: title,
+        authorText: 'DF Legal — UGMON',
+      },
+    })
+    const params = new PrintParameters({
+      view: runtime.view,
+      template,
+    })
+    const result = await print.execute(settings.printServiceUrl, params)
+    return result.url
+  }
+  try {
+    return await tryLayout(settings.layoutName || 'layout_a4_paisagem')
+  } catch {
+    return await tryLayout('map-only')
+  }
 }

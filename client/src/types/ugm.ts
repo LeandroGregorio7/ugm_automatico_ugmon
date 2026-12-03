@@ -1,5 +1,12 @@
 export type InterferenceGroup = 'fundiaria' | 'urbanistica' | 'ambiental' | 'outras'
 
+export const GROUP_ORDER: Record<InterferenceGroup, number> = {
+  fundiaria: 1,
+  urbanistica: 2,
+  ambiental: 3,
+  outras: 4,
+}
+
 export interface PortalSettings {
   portalUrl: string
   webMapId: string
@@ -32,6 +39,9 @@ export interface InterferenceResult {
   layerName: string
   findingText: string
   detailText: string
+  attributes?: Array<{ key: string; value: string }>
+  legendColor?: string
+  legendLabel?: string
   featureCount: number
   source: string
   selected: boolean
@@ -48,6 +58,8 @@ export interface OccupancyRow {
 export interface HistoricalImage {
   year: string
   dataUrl: string
+  annotatedDataUrl?: string
+  detectedCount?: number
   label: string
 }
 
@@ -71,4 +83,13 @@ export interface UgmQueueItem {
   situationMapDataUrl: string
   occupancy: OccupancyRow[]
   histImages: HistoricalImage[]
+}
+
+export function sortInterferencesOfficial(list: InterferenceResult[]): InterferenceResult[] {
+  return [...list].sort((a, b) => {
+    const ga = GROUP_ORDER[a.group] ?? 99
+    const gb = GROUP_ORDER[b.group] ?? 99
+    if (ga !== gb) return ga - gb
+    return a.layerName.localeCompare(b.layerName, 'pt-BR')
+  })
 }

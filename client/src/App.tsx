@@ -19,6 +19,7 @@ import {
   Plus,
   Printer,
   Settings2,
+  Sparkles,
   Square,
   Trash2,
   UploadCloud,
@@ -41,14 +42,20 @@ import {
   utm23sToLatLon,
 } from '@/lib/geo-utils'
 import {
+  DEFAULT_DETECTION_OPTIONS,
+  computeTemporalChanges,
+  detectBuildingsInImage,
+} from '@/lib/building-detector'
+import {
   buildDocxBlob,
   downloadBlob,
   exportBatchDocxZip,
   exportReportPdf,
   exportReportPng,
 } from '@/lib/report-export'
-import type {
-  InterferenceGroup,
+import {
+  sortInterferencesOfficial,
+  type InterferenceGroup,
   PortalSettings,
   SimpleGeoJSONFeature,
   UgmQueueItem,
@@ -103,6 +110,8 @@ export default function App() {
   const [queue, setQueue] = useState<UgmQueueItem[]>([])
   const [activeId, setActiveId] = useState<string | null>(null)
   const [uploadHistYear, setUploadHistYear] = useState('auto')
+  const [detectMinConf, setDetectMinConf] = useState(DEFAULT_DETECTION_OPTIONS.minConfidence)
+  const [detectMinArea, setDetectMinArea] = useState(DEFAULT_DETECTION_OPTIONS.minAreaPx)
 
   const activeItem = useMemo(
     () => queue.find((item) => item.id === activeId) || null,
@@ -383,6 +392,66 @@ export default function App() {
       added.push({ year, dataUrl, label: f.name })
     }
     updateActiveItem((it) => ({ ...it, histImages: [...it.histImages, ...added] }))
+  }
+
+  const handleAutoDetectBuildings = async () => {
+    if (!activeItem || activeItem.histImages.length === 0) {
+      notify('Envie primeiro os prints históricos do Google Earth Pro.')
+      return
+    }
+    setBusyMessage(`Detectando edificações em ${activeItem.histImages.length} imagem(ns)...`)
+    try {
+      const updatedImages = []
+      const yearlyDetections: Array<{ year: number; buildings: Awaited<ReturnType<typeof detectBuildingsInImage>>['buildings'] }> = []
+
+      for (let i = 0; i < activeItem.histImages.length; i++) {
+        const img = activeItem.histImages[i]
+        setBusyMessage(`Analisando edificações — Ano ${img.year} (${i + 1}/${activeItem.histImages.length})...`)
+        const res = await detectBuildingsInImage(img.dataUrl, img.year, {
+          minConfidence: detectMinConf,
+          minAreaPx: detectMinArea,
+          maxAreaPx: DEFAULT_DETECTION_OPTIONS.maxAreaPx,
+        })
+        updatedImages.push({
+          ...img,
+          annotatedDataUrl: res.annotatedDataUrl,
+          detectedCount: res.count,
+        })
+        const parsedYear = parseInt(img.year, 10)
+        if (!Number.isNaN(parsedYear)) {
+          yearlyDetections.push({ year: parsedYear, buildings: res.buildings })
+        }
+      }
+
+      const temporalRows = computeTemporalChanges(yearlyDetections)
+      const last = temporalRows[temporalRows.length - 1]
+      const prev = temporalRows[temporalRows.length - 2]
+      const dynamicNote =
+        last && prev
+          ? `Com base na série temporal (${temporalRows[0].year}–${last.year}), foram detectadas ${last.total} edificações no último ano analisado (${last.added} nova(s) e ${last.removed} removida(s) em relação a ${prev.year}).
+`
+          : ''
+      const methodNote =
+        'Com relação à identificação das edificações, informa-se que as detecções automáticas constituem aproximações obtidas por análise espectral/morfológica de imagens de satélite (Google Earth Pro) sem precisão cartográfica, devendo ser confirmadas em vistoria de campo.'
+
+      updateActiveItem((it) => ({
+        ...it,
+        histImages: updatedImages,
+        occupancy: temporalRows.length > 0 ? temporalRows : it.occupancy,
+        conclusionText: `${dynamicNote}${methodNote}`,
+      }))
+      notify(`Detecção concluída! ${temporalRows.length} ano(s) quantificados automaticamente.`)
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Erro na detecção automática.')
+    } finally {
+      setBusyMessage('')
+    }
+  }
+
+  const handleApplyOccupancyToReport = () => {
+    if (!activeItem) return
+    setActiveTab('report')
+    notify('Tabela de ocupação, prints e gráfico aplicados ao relatório!')
   }
 
   const handleSavePortalSettings = () => {
@@ -979,27 +1048,93 @@ export default function App() {
                     </label>
 
                     {activeItem.histImages.length > 0 && (
-                      <div className="grid grid-cols-3 sm:grid-cols-4 gap-2">
-                        {activeItem.histImages.map((img, idx) => (
-                          <div key={idx} className="border border-slate-200 rounded overflow-hidden bg-slate-900">
-                            <img src={img.dataUrl} alt={img.label} className="w-full h-20 object-cover" />
-                            <div className="bg-black/75 text-white text-[10px] px-1.5 py-0.5 flex justify-between">
-                              <span>Ano {img.year}</span>
-                              <button
-                                onClick={() =>
-                                  updateActiveItem((it) => ({
-                                    ...it,
-                                    histImages: it.histImages.filter((_, i) => i !== idx),
-                                  }))
-                                }
-                                className="text-rose-300"
-                              >
-                                ×
-                              </button>
+                      <>
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                          {activeItem.histImages.map((img, idx) => (
+                            <div key={idx} className="border border-slate-200 rounded overflow-hidden bg-slate-900">
+                              <img
+                                src={img.annotatedDataUrl || img.dataUrl}
+                                alt={img.label}
+                                className="w-full h-24 object-cover"
+                              />
+                              <div className="bg-black/80 text-white text-[10px] px-1.5 py-1 flex items-center justify-between gap-1">
+                                <input
+                                  type="text"
+                                  value={img.year}
+                                  onChange={(e) => {
+                                    const val = e.target.value
+                                    updateActiveItem((it) => ({
+                                      ...it,
+                                      histImages: it.histImages.map((h, i) =>
+                                        i === idx ? { ...h, year: val } : h
+                                      ),
+                                    }))
+                                  }}
+                                  className="w-12 bg-slate-800 text-white text-[10px] px-1 rounded border border-slate-600"
+                                  title="Editar ano do print"
+                                />
+                                {typeof img.detectedCount === 'number' && (
+                                  <span className="text-amber-300 font-bold">{img.detectedCount}</span>
+                                )}
+                                <button
+                                  onClick={() =>
+                                    updateActiveItem((it) => ({
+                                      ...it,
+                                      histImages: it.histImages.filter((_, i) => i !== idx),
+                                    }))
+                                  }
+                                  className="text-rose-300 hover:text-white font-bold"
+                                >
+                                  ×
+                                </button>
+                              </div>
                             </div>
+                          ))}
+                        </div>
+
+                        {/* Automatic Building Detection Controls */}
+                        <div className="bg-sky-50/80 border border-sky-200 rounded-lg p-2.5 space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[11px] font-bold text-[#0F3D5E] flex items-center gap-1">
+                              <Sparkles className="w-3.5 h-3.5 text-[#0079C1]" />
+                              Detecção Automática de Edificações (Visão Computacional)
+                            </span>
+                            <button
+                              onClick={() => void handleAutoDetectBuildings()}
+                              disabled={!!busyMessage}
+                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded text-xs font-semibold bg-[#0079C1] text-white hover:bg-[#0066a3] disabled:opacity-50 shadow-sm"
+                            >
+                              <Sparkles className="w-3.5 h-3.5" /> Detectar & Quantificar
+                            </button>
                           </div>
-                        ))}
-                      </div>
+                          <div className="grid grid-cols-2 gap-3 text-[11px] text-slate-700">
+                            <label className="flex flex-col gap-0.5">
+                              <span>Confiança mínima: <strong>{detectMinConf.toFixed(2)}</strong></span>
+                              <input
+                                type="range"
+                                min="0.45"
+                                max="0.80"
+                                step="0.02"
+                                value={detectMinConf}
+                                onChange={(e) => setDetectMinConf(parseFloat(e.target.value))}
+                                className="accent-[#0079C1]"
+                              />
+                            </label>
+                            <label className="flex flex-col gap-0.5">
+                              <span>Tamanho mínimo: <strong>{detectMinArea} px²</strong></span>
+                              <input
+                                type="range"
+                                min="14"
+                                max="80"
+                                step="2"
+                                value={detectMinArea}
+                                onChange={(e) => setDetectMinArea(parseInt(e.target.value, 10))}
+                                className="accent-[#0079C1]"
+                              />
+                            </label>
+                          </div>
+                        </div>
+                      </>
                     )}
 
                     <div className="flex items-center justify-between">
@@ -1102,6 +1237,15 @@ export default function App() {
                         })}
                       </div>
                     </div>
+
+                    <div className="flex justify-end pt-1">
+                      <button
+                        onClick={handleApplyOccupancyToReport}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded text-xs font-semibold bg-[#00897B] text-white hover:bg-[#007568] shadow-sm"
+                      >
+                        <CheckCircle2 className="w-4 h-4" /> Aplicar no Relatório
+                      </button>
+                    </div>
                   </>
                 )}
               </div>
@@ -1135,14 +1279,13 @@ export default function App() {
                     <button
                       disabled={!activeItem}
                       onClick={async () => {
-                        if (!activeItem || !reportRootRef.current) return
+                        if (!activeItem) return
                         setBusyMessage('Gerando PDF...')
                         try {
-                          await exportReportPdf(
-                            reportRootRef.current,
-                            `UGM_${activeItem.ugmNumber}_${activeItem.ugmYear}.pdf`
-                          )
-                          notify('PDF exportado!')
+                          await exportReportPdf(activeItem, LOGO_URL)
+                          notify('PDF exportado com sucesso!')
+                        } catch (err) {
+                          notify(err instanceof Error ? `Erro ao gerar PDF: ${err.message}` : 'Erro ao gerar PDF.')
                         } finally {
                           setBusyMessage('')
                         }
@@ -1154,12 +1297,13 @@ export default function App() {
                     <button
                       disabled={!activeItem}
                       onClick={async () => {
-                        if (!activeItem || !reportRootRef.current) return
-                        await exportReportPng(
-                          reportRootRef.current,
-                          `UGM_${activeItem.ugmNumber}_${activeItem.ugmYear}_Pag1.png`
-                        )
-                        notify('PNG exportado!')
+                        if (!activeItem) return
+                        try {
+                          await exportReportPng(activeItem, LOGO_URL)
+                          notify('PNG exportado com sucesso!')
+                        } catch (err) {
+                          notify(err instanceof Error ? `Erro ao gerar PNG: ${err.message}` : 'Erro ao gerar PNG.')
+                        }
                       }}
                       className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded text-xs font-semibold bg-[#0079C1] text-white hover:bg-[#0066a3] disabled:opacity-50"
                     >
@@ -1354,14 +1498,21 @@ export default function App() {
                       </div>
                     </div>
 
-                    {/* MAPAS INDIVIDUAIS */}
-                    {activeItem.interferences
-                      .filter((i) => i.selected)
-                      .map((inf, idx) => (
+                    {/* MAPAS INDIVIDUAIS (ORDEM OFICIAL: FUNDIÁRIA → URBANÍSTICA → AMBIENTAL) */}
+                    {sortInterferencesOfficial(activeItem.interferences.filter((i) => i.selected)).map((inf, idx) => {
+                      const grpTitle =
+                        inf.group === 'fundiaria'
+                          ? 'SITUAÇÃO FUNDIÁRIA'
+                          : inf.group === 'urbanistica'
+                          ? 'SITUAÇÃO URBANÍSTICA'
+                          : inf.group === 'ambiental'
+                          ? 'SITUAÇÃO AMBIENTAL'
+                          : 'OUTRA CAMADA'
+                      return (
                         <div key={inf.id} className="report-sheet p-3 text-[11px] rounded">
                           <div className="border border-black">
                             <div className="bg-[#BDD7EE] border-b border-black px-2 py-1 font-bold text-[11px]">
-                              MAPA {idx + 2} — {inf.layerName}: {inf.findingText}
+                              MAPA {idx + 2} - {grpTitle}: {inf.findingText}
                             </div>
                             <div className="p-2">
                               <div className="h-52 bg-slate-100 border border-slate-300 flex items-center justify-center overflow-hidden">
@@ -1386,7 +1537,104 @@ export default function App() {
                             Relatório UGM nº {activeItem.ugmNumber}/{activeItem.ugmYear} – Pág. {idx + 2}
                           </div>
                         </div>
-                      ))}
+                      )
+                    })}
+
+                    {/* HISTÓRICO DE OCUPAÇÃO (GOOGLE EARTH PRO) + UPLOAD DIRETO */}
+                    <div className="report-sheet p-3 text-[11px] rounded space-y-2.5">
+                      <div className="bg-[#BDD7EE] border border-black px-2 py-1 font-bold flex items-center justify-between">
+                        <span>MAPAS HISTÓRICOS DE OCUPAÇÃO (Google Earth Pro)</span>
+                        <div className="flex items-center gap-1.5">
+                        <button onClick={() => setActiveTab('history')} className="bg-white text-[#0F3D5E] border border-[#0F3D5E]/30 px-2 py-0.5 rounded text-[10px] font-semibold hover:bg-slate-100">Editar / Detectar</button>
+                        <label className="cursor-pointer bg-[#0F3D5E] text-white px-2 py-0.5 rounded text-[10px] font-semibold hover:bg-[#173C46]">
+                          + Anexar / Arrastar Prints
+                          <input
+                            type="file"
+                            multiple
+                            accept="image/*"
+                            className="hidden"
+                            onChange={(e) => {
+                              void handleUploadHistImages(e.target.files)
+                              e.target.value = ''
+                            }}
+                          />
+                        </label>
+                        </div>
+                      </div>
+
+                      {activeItem.histImages.length === 0 ? (
+                        <label
+                          onDragOver={(e) => e.preventDefault()}
+                          onDrop={(e) => {
+                            e.preventDefault()
+                            void handleUploadHistImages(e.dataTransfer.files)
+                          }}
+                          className="block border-2 border-dashed border-slate-300 hover:border-[#0079C1] rounded p-4 text-center cursor-pointer bg-slate-50 text-slate-600"
+                        >
+                          Arraste aqui os prints anuais do <strong>Google Earth Pro</strong> (ou clique para selecionar). Eles entram automaticamente no Word e no PDF.
+                          <input
+                            type="file"
+                            multiple
+                            accept="image/*"
+                            className="hidden"
+                            onChange={(e) => {
+                              void handleUploadHistImages(e.target.files)
+                              e.target.value = ''
+                            }}
+                          />
+                        </label>
+                      ) : (
+                        <div className="grid grid-cols-2 gap-2">
+                          {activeItem.histImages.map((img, idx) => (
+                            <div key={idx} className="border border-black">
+                              <div className="bg-[#BDD7EE] border-b border-black px-2 py-0.5 font-bold text-[10px] flex justify-between items-center">
+                                <span>IMAGEM DE SATÉLITE — ANO: {img.year}</span>
+                                <button
+                                  onClick={() =>
+                                    updateActiveItem((it) => ({
+                                      ...it,
+                                      histImages: it.histImages.filter((_, i) => i !== idx),
+                                    }))
+                                  }
+                                  className="text-rose-700 font-bold"
+                                  title="Remover print"
+                                >
+                                  ×
+                                </button>
+                              </div>
+                              <img src={img.annotatedDataUrl || img.dataUrl} alt={img.label} className="w-full h-44 object-contain bg-black" />
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {/* Gráfico de Evolução das Edificações */}
+                      <div className="border border-slate-300 rounded p-2 bg-white">
+                        <div className="font-bold text-[10px] text-center text-[#0F3D5E] mb-1.5">
+                          EVOLUÇÃO DO NÚMERO DE EDIFICAÇÕES DETECTADAS POR ANO
+                        </div>
+                        <div className="flex items-end justify-around gap-2 h-28 pt-3 px-2">
+                          {activeItem.occupancy.map((row, idx) => {
+                            const maxVal = Math.max(1, ...activeItem.occupancy.map((r) => r.total))
+                            const pct = Math.round((row.total / maxVal) * 100)
+                            const colors = ['#440154', '#3e4989', '#26828e', '#35b779', '#6ece58', '#d99b26']
+                            return (
+                              <div key={idx} className="flex-1 flex flex-col items-center gap-0.5 h-full justify-end">
+                                <span className="text-[9px] font-bold text-slate-700">{row.total}</span>
+                                <div
+                                  className="w-full max-w-9 rounded-t"
+                                  style={{
+                                    height: `${Math.max(4, pct)}%`,
+                                    backgroundColor: colors[idx % colors.length],
+                                  }}
+                                />
+                                <span className="text-[9px] text-slate-600">{row.year}</span>
+                              </div>
+                            )
+                          })}
+                        </div>
+                      </div>
+                    </div>
 
                     {/* OBSERVAÇÕES E ASSINATURA */}
                     <div className="report-sheet p-4 text-[11px] rounded space-y-3">
