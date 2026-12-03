@@ -17,7 +17,6 @@ import {
   Pentagon,
   Play,
   Plus,
-  Printer,
   Settings2,
   Sparkles,
   Square,
@@ -29,7 +28,6 @@ import {
   DEFAULT_PORTAL_SETTINGS,
   captureNativeLayerMaps,
   createUgmMapRuntime,
-  exportEnterprisePrintPdf,
   runSpatialInterference,
   showFeatureOnArcGISView,
   type UgmMapRuntime,
@@ -43,8 +41,10 @@ import {
 } from '@/lib/geo-utils'
 import {
   DEFAULT_DETECTION_OPTIONS,
+  analyzeConfidenceProfile,
   computeTemporalChanges,
   detectBuildingsInImage,
+  type ConfidenceProfileAnalysis,
 } from '@/lib/building-detector'
 import {
   buildDocxBlob,
@@ -112,6 +112,8 @@ export default function App() {
   const [uploadHistYear, setUploadHistYear] = useState('auto')
   const [detectMinConf, setDetectMinConf] = useState(DEFAULT_DETECTION_OPTIONS.minConfidence)
   const [detectMinArea, setDetectMinArea] = useState(DEFAULT_DETECTION_OPTIONS.minAreaPx)
+  const [confProfile, setConfProfile] = useState<ConfidenceProfileAnalysis | null>(null)
+  const [lightboxImg, setLightboxImg] = useState<{ src: string; title: string } | null>(null)
 
   const activeItem = useMemo(
     () => queue.find((item) => item.id === activeId) || null,
@@ -394,7 +396,30 @@ export default function App() {
     updateActiveItem((it) => ({ ...it, histImages: [...it.histImages, ...added] }))
   }
 
-  const handleAutoDetectBuildings = async () => {
+  const handleAnalyzeConfidenceProfile = async () => {
+    if (!activeItem || activeItem.histImages.length === 0) {
+      notify('Envie primeiro os prints históricos do Google Earth Pro.')
+      return
+    }
+    setBusyMessage(`Analisando intervalo de confiança ideal em ${activeItem.histImages.length} imagem(ns)...`)
+    try {
+      const profile = await analyzeConfidenceProfile(
+        activeItem.histImages,
+        detectMinArea,
+        DEFAULT_DETECTION_OPTIONS.maxAreaPx
+      )
+      setConfProfile(profile)
+      setDetectMinConf(profile.suggestedThreshold)
+      notify(`Intervalo ideal calculado: ${profile.recommendedMin.toFixed(2)}–${profile.recommendedMax.toFixed(2)} (sugerido: ${profile.suggestedThreshold.toFixed(2)}).`)
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Erro ao analisar intervalo de confiança.')
+    } finally {
+      setBusyMessage('')
+    }
+  }
+
+  const handleAutoDetectBuildings = async (overrideConf?: number) => {
+    const confToUse = typeof overrideConf === 'number' ? overrideConf : detectMinConf
     if (!activeItem || activeItem.histImages.length === 0) {
       notify('Envie primeiro os prints históricos do Google Earth Pro.')
       return
@@ -408,7 +433,7 @@ export default function App() {
         const img = activeItem.histImages[i]
         setBusyMessage(`Analisando edificações — Ano ${img.year} (${i + 1}/${activeItem.histImages.length})...`)
         const res = await detectBuildingsInImage(img.dataUrl, img.year, {
-          minConfidence: detectMinConf,
+          minConfidence: confToUse,
           minAreaPx: detectMinArea,
           maxAreaPx: DEFAULT_DETECTION_OPTIONS.maxAreaPx,
         })
@@ -1055,7 +1080,14 @@ export default function App() {
                               <img
                                 src={img.annotatedDataUrl || img.dataUrl}
                                 alt={img.label}
-                                className="w-full h-24 object-cover"
+                                onClick={() =>
+                                  setLightboxImg({
+                                    src: img.annotatedDataUrl || img.dataUrl,
+                                    title: `Ano ${img.year}${typeof img.detectedCount === 'number' ? ` — ${img.detectedCount} detectadas` : ''}`,
+                                  })
+                                }
+                                title="Clique para ampliar e conferir as detecções"
+                                className="w-full h-24 object-cover cursor-zoom-in hover:opacity-90"
                               />
                               <div className="bg-black/80 text-white text-[10px] px-1.5 py-1 flex items-center justify-between gap-1">
                                 <input
@@ -1099,14 +1131,63 @@ export default function App() {
                               <Sparkles className="w-3.5 h-3.5 text-[#0079C1]" />
                               Detecção Automática de Edificações (Visão Computacional)
                             </span>
-                            <button
-                              onClick={() => void handleAutoDetectBuildings()}
-                              disabled={!!busyMessage}
-                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded text-xs font-semibold bg-[#0079C1] text-white hover:bg-[#0066a3] disabled:opacity-50 shadow-sm"
-                            >
-                              <Sparkles className="w-3.5 h-3.5" /> Detectar & Quantificar
-                            </button>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <button
+                                onClick={() => void handleAnalyzeConfidenceProfile()}
+                                disabled={!!busyMessage}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded text-[11px] font-semibold bg-white text-[#0F3D5E] border border-[#0079C1] hover:bg-sky-100 disabled:opacity-50"
+                                title="Analisa as imagens enviadas e sugere o intervalo ideal de confiança"
+                              >
+                                Analisar Intervalo Ideal
+                              </button>
+                              <button
+                                onClick={() => void handleAutoDetectBuildings()}
+                                disabled={!!busyMessage}
+                                className="inline-flex items-center gap-1 px-3 py-1.5 rounded text-xs font-semibold bg-[#0079C1] text-white hover:bg-[#0066a3] disabled:opacity-50 shadow-sm"
+                              >
+                                <Sparkles className="w-3.5 h-3.5" /> Detectar & Quantificar
+                              </button>
+                            </div>
                           </div>
+
+                          {confProfile && (
+                            <div className="bg-white border border-sky-200 rounded p-2 space-y-1.5">
+                              <div className="text-[11px] text-[#0F3D5E] font-medium">
+                                {confProfile.summary}
+                              </div>
+                              <div className="grid grid-cols-4 sm:grid-cols-8 gap-1">
+                                {confProfile.distribution.map((pt) => {
+                                  const isRecommended =
+                                    pt.threshold >= confProfile.recommendedMin &&
+                                    pt.threshold <= confProfile.recommendedMax
+                                  const isActive = Math.abs(detectMinConf - pt.threshold) < 0.015
+                                  return (
+                                    <button
+                                      key={pt.threshold}
+                                      onClick={() => {
+                                        setDetectMinConf(pt.threshold)
+                                        void handleAutoDetectBuildings(pt.threshold)
+                                      }}
+                                      className={`rounded px-1 py-1 text-center border transition text-[10px] ${
+                                        isActive
+                                          ? 'bg-[#0079C1] text-white border-[#0079C1] font-bold'
+                                          : isRecommended
+                                          ? 'bg-emerald-50 text-emerald-900 border-emerald-300 hover:bg-emerald-100'
+                                          : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                                      }`}
+                                      title={`Média: ${pt.avgCount}/ano (mín ${pt.minCount} – máx ${pt.maxCount}) | Estabilidade: ${pt.stabilityScore}%`}
+                                    >
+                                      <div>≥{pt.threshold.toFixed(2)}</div>
+                                      <div className="font-bold">~{pt.avgCount}</div>
+                                    </button>
+                                  )
+                                })}
+                              </div>
+                              <div className="text-[10px] text-slate-500">
+                                Verde = faixa recomendada ({confProfile.recommendedMin.toFixed(2)}–{confProfile.recommendedMax.toFixed(2)}). Clique em qualquer corte para aplicar na hora, ou clique numa miniatura para ampliar.
+                              </div>
+                            </div>
+                          )}
                           <div className="grid grid-cols-2 gap-3 text-[11px] text-slate-700">
                             <label className="flex flex-col gap-0.5">
                               <span>Confiança mínima: <strong>{detectMinConf.toFixed(2)}</strong></span>
@@ -1299,54 +1380,35 @@ export default function App() {
                       onClick={async () => {
                         if (!activeItem) return
                         try {
+                          setBusyMessage('Gerando PNG de todas as páginas...')
                           await exportReportPng(activeItem, LOGO_URL)
-                          notify('PNG exportado com sucesso!')
+                          notify('Todas as páginas em PNG foram exportadas!')
                         } catch (err) {
                           notify(err instanceof Error ? `Erro ao gerar PNG: ${err.message}` : 'Erro ao gerar PNG.')
+                        } finally {
+                          setBusyMessage('')
                         }
                       }}
                       className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded text-xs font-semibold bg-[#0079C1] text-white hover:bg-[#0066a3] disabled:opacity-50"
                     >
-                      <ImageIcon className="w-3.5 h-3.5" /> PNG
+                      <ImageIcon className="w-3.5 h-3.5" /> PNGs (Todas)
                     </button>
                     <button
                       disabled={queue.length === 0}
                       onClick={async () => {
-                        setBusyMessage(`Empacotando ${queue.length} relatórios Word...`)
+                        setBusyMessage(`Empacotando ${queue.length} relatório(s) em Word + PDF + PNG...`)
                         try {
-                          await exportBatchDocxZip(queue, LOGO_URL)
-                          notify('Lote ZIP baixado!')
+                          await exportBatchDocxZip(queue, LOGO_URL, (msg) => setBusyMessage(msg))
+                          notify('Lote completo (DOCX + PDF + PNG) baixado!')
                         } finally {
                           setBusyMessage('')
                         }
                       }}
                       className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded text-xs font-semibold bg-[#00897B] text-white hover:bg-[#007568] disabled:opacity-50"
                     >
-                      <Archive className="w-3.5 h-3.5" /> Lote ZIP
+                      <Archive className="w-3.5 h-3.5" /> Lote Completo ZIP
                     </button>
-                    <button
-                      disabled={!runtimeRef.current || !activeItem}
-                      onClick={async () => {
-                        if (!runtimeRef.current || !activeItem) return
-                        setBusyMessage('Enviando ao DF_Legal_Printer_Service_V5...')
-                        try {
-                          const url = await exportEnterprisePrintPdf(
-                            runtimeRef.current,
-                            settings,
-                            `UGM ${activeItem.ugmNumber}/${activeItem.ugmYear}`
-                          )
-                          window.open(url, '_blank', 'noopener,noreferrer')
-                        } catch {
-                          notify('Erro no serviço de impressão ArcGIS. Use o botão PDF local.')
-                        } finally {
-                          setBusyMessage('')
-                        }
-                      }}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded text-xs font-semibold bg-slate-700 text-white hover:bg-slate-800 disabled:opacity-50"
-                      title="Imprimir mapa atual via DF_Legal_Printer_Service_V5"
-                    >
-                      <Printer className="w-3.5 h-3.5" /> Print ArcGIS
-                    </button>
+
                   </div>
                 </div>
 
@@ -1788,6 +1850,29 @@ export default function App() {
               >
                 Entendi
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: ZOOM LIGHTBOX PARA INSPECIONAR DETECÇÕES */}
+      {lightboxImg && (
+        <div
+          onClick={() => setLightboxImg(null)}
+          className="fixed inset-0 z-50 bg-slate-900/80 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-xl max-w-4xl w-full overflow-hidden shadow-2xl border border-slate-300"
+          >
+            <div className="bg-[#0F3D5E] text-white px-4 py-2 flex items-center justify-between text-xs font-bold">
+              <span>{lightboxImg.title}</span>
+              <button onClick={() => setLightboxImg(null)} className="hover:text-amber-300">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-2 bg-black flex justify-center">
+              <img src={lightboxImg.src} alt={lightboxImg.title} className="max-h-[78vh] w-auto object-contain" />
             </div>
           </div>
         </div>
