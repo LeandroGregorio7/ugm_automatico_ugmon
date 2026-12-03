@@ -44,6 +44,7 @@ import {
   analyzeConfidenceProfile,
   computeTemporalChanges,
   detectBuildingsInImage,
+  renderAnnotatedDetectionImage,
   type ConfidenceProfileAnalysis,
 } from '@/lib/building-detector'
 import {
@@ -52,6 +53,7 @@ import {
   exportBatchDocxZip,
   exportReportPdf,
   exportReportPng,
+  renderOccupancyChartDataUrl,
 } from '@/lib/report-export'
 import {
   sortInterferencesOfficial,
@@ -113,7 +115,8 @@ export default function App() {
   const [detectMinConf, setDetectMinConf] = useState(DEFAULT_DETECTION_OPTIONS.minConfidence)
   const [detectMinArea, setDetectMinArea] = useState(DEFAULT_DETECTION_OPTIONS.minAreaPx)
   const [confProfile, setConfProfile] = useState<ConfidenceProfileAnalysis | null>(null)
-  const [lightboxImg, setLightboxImg] = useState<{ src: string; title: string } | null>(null)
+  const [inspectorIdx, setInspectorIdx] = useState<number | null>(null)
+  const [inspectorZoom, setInspectorZoom] = useState<number>(150)
 
   const activeItem = useMemo(
     () => queue.find((item) => item.id === activeId) || null,
@@ -218,6 +221,24 @@ export default function App() {
       void showFeatureOnArcGISView(runtimeRef.current, activeItem.feature)
     }
   }, [activeId])
+
+  // Auto-sync Tab 1 batch header metadata (UGM number, year, date, SEI, author, reg) to all queue items immediately
+  useEffect(() => {
+    const start = parseInt(batchStartNum || '1', 10)
+    if (Number.isNaN(start)) return
+    setQueue((prev) => {
+      if (prev.length === 0) return prev
+      return prev.map((item, idx) => ({
+        ...item,
+        ugmNumber: String(start + idx),
+        ugmYear: batchYear,
+        date: batchDate,
+        seiProcess: batchSei,
+        author: batchAuthor,
+        reg: batchReg,
+      }))
+    })
+  }, [batchStartNum, batchYear, batchDate, batchSei, batchAuthor, batchReg])
 
   const updateActiveItem = (updater: (item: UgmQueueItem) => UgmQueueItem) => {
     if (!activeId) return
@@ -418,30 +439,36 @@ export default function App() {
     }
   }
 
-  const handleAutoDetectBuildings = async (overrideConf?: number) => {
+  const handleAutoDetectBuildings = async (overrideConf?: number, overrideMinArea?: number) => {
     const confToUse = typeof overrideConf === 'number' ? overrideConf : detectMinConf
+    const areaToUse = typeof overrideMinArea === 'number' ? overrideMinArea : detectMinArea
     if (!activeItem || activeItem.histImages.length === 0) {
       notify('Envie primeiro os prints históricos do Google Earth Pro.')
       return
     }
     setBusyMessage(`Detectando edificações em ${activeItem.histImages.length} imagem(ns)...`)
     try {
-      const updatedImages = []
-      const yearlyDetections: Array<{ year: number; buildings: Awaited<ReturnType<typeof detectBuildingsInImage>>['buildings'] }> = []
+      const sortedImgs = [...activeItem.histImages].sort(
+        (a, b) => (parseInt(a.year, 10) || 0) - (parseInt(b.year, 10) || 0)
+      )
+      const rawPerImg: Array<{
+        img: (typeof sortedImgs)[number]
+        buildings: Awaited<ReturnType<typeof detectBuildingsInImage>>['buildings']
+      }> = []
+      const yearlyDetections: Array<{
+        year: number
+        buildings: Awaited<ReturnType<typeof detectBuildingsInImage>>['buildings']
+      }> = []
 
-      for (let i = 0; i < activeItem.histImages.length; i++) {
-        const img = activeItem.histImages[i]
-        setBusyMessage(`Analisando edificações — Ano ${img.year} (${i + 1}/${activeItem.histImages.length})...`)
+      for (let i = 0; i < sortedImgs.length; i++) {
+        const img = sortedImgs[i]
+        setBusyMessage(`Analisando edificações — Ano ${img.year} (${i + 1}/${sortedImgs.length})...`)
         const res = await detectBuildingsInImage(img.dataUrl, img.year, {
           minConfidence: confToUse,
-          minAreaPx: detectMinArea,
+          minAreaPx: areaToUse,
           maxAreaPx: DEFAULT_DETECTION_OPTIONS.maxAreaPx,
         })
-        updatedImages.push({
-          ...img,
-          annotatedDataUrl: res.annotatedDataUrl,
-          detectedCount: res.count,
-        })
+        rawPerImg.push({ img, buildings: res.buildings })
         const parsedYear = parseInt(img.year, 10)
         if (!Number.isNaN(parsedYear)) {
           yearlyDetections.push({ year: parsedYear, buildings: res.buildings })
@@ -449,12 +476,30 @@ export default function App() {
       }
 
       const temporalRows = computeTemporalChanges(yearlyDetections)
+
+      // Re-render each annotated image with its exact Total + Novas (adições) + Removidas on the banner
+      const updatedImages = []
+      for (const entry of rawPerImg) {
+        const row = temporalRows.find((r) => String(r.year) === String(entry.img.year))
+        const annotatedDataUrl = await renderAnnotatedDetectionImage(
+          entry.img.dataUrl,
+          entry.img.year,
+          entry.buildings,
+          confToUse,
+          row ? { added: row.added, removed: row.removed } : undefined
+        )
+        updatedImages.push({
+          ...entry.img,
+          annotatedDataUrl,
+          detectedCount: entry.buildings.length,
+        })
+      }
+
       const last = temporalRows[temporalRows.length - 1]
       const prev = temporalRows[temporalRows.length - 2]
       const dynamicNote =
         last && prev
-          ? `Com base na série temporal (${temporalRows[0].year}–${last.year}), foram detectadas ${last.total} edificações no último ano analisado (${last.added} nova(s) e ${last.removed} removida(s) em relação a ${prev.year}).
-`
+          ? `Com base na série temporal (${temporalRows[0].year}–${last.year}), foram detectadas ${last.total} edificações no último ano analisado (+${last.added} nova(s) e -${last.removed} removida(s) em relação a ${prev.year}).\n`
           : ''
       const methodNote =
         'Com relação à identificação das edificações, informa-se que as detecções automáticas constituem aproximações obtidas por análise espectral/morfológica de imagens de satélite (Google Earth Pro) sem precisão cartográfica, devendo ser confirmadas em vistoria de campo.'
@@ -465,7 +510,7 @@ export default function App() {
         occupancy: temporalRows.length > 0 ? temporalRows : it.occupancy,
         conclusionText: `${dynamicNote}${methodNote}`,
       }))
-      notify(`Detecção concluída! ${temporalRows.length} ano(s) quantificados automaticamente.`)
+      notify(`Detecção concluída! ${temporalRows.length} ano(s) quantificados com adições e remoções.`)
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Erro na detecção automática.')
     } finally {
@@ -1080,12 +1125,10 @@ export default function App() {
                               <img
                                 src={img.annotatedDataUrl || img.dataUrl}
                                 alt={img.label}
-                                onClick={() =>
-                                  setLightboxImg({
-                                    src: img.annotatedDataUrl || img.dataUrl,
-                                    title: `Ano ${img.year}${typeof img.detectedCount === 'number' ? ` — ${img.detectedCount} detectadas` : ''}`,
-                                  })
-                                }
+                                onClick={() => {
+                                  setInspectorIdx(idx)
+                                  setInspectorZoom(150)
+                                }}
                                 title="Clique para ampliar e conferir as detecções"
                                 className="w-full h-24 object-cover cursor-zoom-in hover:opacity-90"
                               />
@@ -1183,8 +1226,39 @@ export default function App() {
                                   )
                                 })}
                               </div>
+                              <div className="pt-1 border-t border-slate-200">
+                                <div className="text-[10px] font-bold text-[#0F3D5E] mb-1">
+                                  Prévia de Tamanho Mínimo de Pixel (px²) — clique para aplicar:
+                                </div>
+                                <div className="grid grid-cols-3 sm:grid-cols-6 gap-1">
+                                  {confProfile.areaDistribution.map((ap) => {
+                                    const isBestArea = ap.minAreaPx === confProfile.suggestedMinArea
+                                    const isActiveArea = Math.abs(detectMinArea - ap.minAreaPx) <= 2
+                                    return (
+                                      <button
+                                        key={ap.minAreaPx}
+                                        onClick={() => {
+                                          setDetectMinArea(ap.minAreaPx)
+                                          void handleAutoDetectBuildings(detectMinConf, ap.minAreaPx)
+                                        }}
+                                        className={`rounded px-1 py-1 text-center border transition text-[10px] ${
+                                          isActiveArea
+                                            ? 'bg-[#0F3D5E] text-white border-[#0F3D5E] font-bold'
+                                            : isBestArea
+                                            ? 'bg-emerald-50 text-emerald-900 border-emerald-300 hover:bg-emerald-100'
+                                            : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                                        }`}
+                                        title={`Média: ${ap.avgCount}/ano (mín ${ap.minCount} – máx ${ap.maxCount}) | Estabilidade: ${ap.stabilityScore}%`}
+                                      >
+                                        <div>≥{ap.minAreaPx} px²</div>
+                                        <div className="font-bold">~{ap.avgCount}</div>
+                                      </button>
+                                    )
+                                  })}
+                                </div>
+                              </div>
                               <div className="text-[10px] text-slate-500">
-                                Verde = faixa recomendada ({confProfile.recommendedMin.toFixed(2)}–{confProfile.recommendedMax.toFixed(2)}). Clique em qualquer corte para aplicar na hora, ou clique numa miniatura para ampliar.
+                                Verde = recomendado. Clique em qualquer corte de confiança ou tamanho de pixel para recalcular, ou clique em qualquer miniatura para abrir a lupa de conferência.
                               </div>
                             </div>
                           )}
@@ -1602,25 +1676,30 @@ export default function App() {
                       )
                     })}
 
-                    {/* HISTÓRICO DE OCUPAÇÃO (GOOGLE EARTH PRO) + UPLOAD DIRETO */}
+                    {/* HISTÓRICO DE OCUPAÇÃO (GOOGLE EARTH PRO) — SEM GRÁFICO, COM ADIÇÕES E REMOÇÕES EM CADA IMAGEM */}
                     <div className="report-sheet p-3 text-[11px] rounded space-y-2.5">
                       <div className="bg-[#BDD7EE] border border-black px-2 py-1 font-bold flex items-center justify-between">
                         <span>MAPAS HISTÓRICOS DE OCUPAÇÃO (Google Earth Pro)</span>
                         <div className="flex items-center gap-1.5">
-                        <button onClick={() => setActiveTab('history')} className="bg-white text-[#0F3D5E] border border-[#0F3D5E]/30 px-2 py-0.5 rounded text-[10px] font-semibold hover:bg-slate-100">Editar / Detectar</button>
-                        <label className="cursor-pointer bg-[#0F3D5E] text-white px-2 py-0.5 rounded text-[10px] font-semibold hover:bg-[#173C46]">
-                          + Anexar / Arrastar Prints
-                          <input
-                            type="file"
-                            multiple
-                            accept="image/*"
-                            className="hidden"
-                            onChange={(e) => {
-                              void handleUploadHistImages(e.target.files)
-                              e.target.value = ''
-                            }}
-                          />
-                        </label>
+                          <button
+                            onClick={() => setActiveTab('history')}
+                            className="bg-white text-[#0F3D5E] border border-[#0F3D5E]/30 px-2 py-0.5 rounded text-[10px] font-semibold hover:bg-slate-100"
+                          >
+                            Editar / Detectar
+                          </button>
+                          <label className="cursor-pointer bg-[#0F3D5E] text-white px-2 py-0.5 rounded text-[10px] font-semibold hover:bg-[#173C46]">
+                            + Anexar / Arrastar Prints
+                            <input
+                              type="file"
+                              multiple
+                              accept="image/*"
+                              className="hidden"
+                              onChange={(e) => {
+                                void handleUploadHistImages(e.target.files)
+                                e.target.value = ''
+                              }}
+                            />
+                          </label>
                         </div>
                       </div>
 
@@ -1646,63 +1725,66 @@ export default function App() {
                           />
                         </label>
                       ) : (
-                        <div className="grid grid-cols-2 gap-2">
-                          {activeItem.histImages.map((img, idx) => (
-                            <div key={idx} className="border border-black">
-                              <div className="bg-[#BDD7EE] border-b border-black px-2 py-0.5 font-bold text-[10px] flex justify-between items-center">
-                                <span>IMAGEM DE SATÉLITE — ANO: {img.year}</span>
-                                <button
-                                  onClick={() =>
-                                    updateActiveItem((it) => ({
-                                      ...it,
-                                      histImages: it.histImages.filter((_, i) => i !== idx),
-                                    }))
-                                  }
-                                  className="text-rose-700 font-bold"
-                                  title="Remover print"
-                                >
-                                  ×
-                                </button>
-                              </div>
-                              <img src={img.annotatedDataUrl || img.dataUrl} alt={img.label} className="w-full h-44 object-contain bg-black" />
-                            </div>
-                          ))}
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          {[...activeItem.histImages]
+                            .sort((a, b) => (parseInt(a.year, 10) || 0) - (parseInt(b.year, 10) || 0))
+                            .map((img, idx) => {
+                              const row = activeItem.occupancy.find((r) => String(r.year) === String(img.year))
+                              const origIdx = activeItem.histImages.indexOf(img)
+                              return (
+                                <div key={idx} className="border border-black">
+                                  <div className="bg-[#BDD7EE] border-b border-black px-2 py-1 font-bold text-[10px] flex justify-between items-center gap-1">
+                                    <span>
+                                      ANO: {img.year}
+                                      {row
+                                        ? ` — Total: ${row.total} | +${row.added} Novas | -${row.removed} Remov.`
+                                        : ''}
+                                    </span>
+                                    <div className="flex items-center gap-1.5 shrink-0">
+                                      <button
+                                        onClick={() => {
+                                          setInspectorIdx(origIdx >= 0 ? origIdx : idx)
+                                          setInspectorZoom(150)
+                                        }}
+                                        className="bg-white/90 text-[#0F3D5E] px-1.5 py-0.5 rounded text-[9px] font-semibold"
+                                      >
+                                        Ampliar
+                                      </button>
+                                      <button
+                                        onClick={() =>
+                                          updateActiveItem((it) => ({
+                                            ...it,
+                                            histImages: it.histImages.filter((h) => h !== img),
+                                          }))
+                                        }
+                                        className="text-rose-700 font-bold"
+                                        title="Remover print"
+                                      >
+                                        ×
+                                      </button>
+                                    </div>
+                                  </div>
+                                  <img
+                                    src={img.annotatedDataUrl || img.dataUrl}
+                                    alt={img.label}
+                                    onClick={() => {
+                                      setInspectorIdx(origIdx >= 0 ? origIdx : idx)
+                                      setInspectorZoom(150)
+                                    }}
+                                    className="w-full h-48 object-contain bg-black cursor-zoom-in"
+                                  />
+                                </div>
+                              )
+                            })}
                         </div>
                       )}
-
-                      {/* Gráfico de Evolução das Edificações */}
-                      <div className="border border-slate-300 rounded p-2 bg-white">
-                        <div className="font-bold text-[10px] text-center text-[#0F3D5E] mb-1.5">
-                          EVOLUÇÃO DO NÚMERO DE EDIFICAÇÕES DETECTADAS POR ANO
-                        </div>
-                        <div className="flex items-end justify-around gap-2 h-28 pt-3 px-2">
-                          {activeItem.occupancy.map((row, idx) => {
-                            const maxVal = Math.max(1, ...activeItem.occupancy.map((r) => r.total))
-                            const pct = Math.round((row.total / maxVal) * 100)
-                            const colors = ['#440154', '#3e4989', '#26828e', '#35b779', '#6ece58', '#d99b26']
-                            return (
-                              <div key={idx} className="flex-1 flex flex-col items-center gap-0.5 h-full justify-end">
-                                <span className="text-[9px] font-bold text-slate-700">{row.total}</span>
-                                <div
-                                  className="w-full max-w-9 rounded-t"
-                                  style={{
-                                    height: `${Math.max(4, pct)}%`,
-                                    backgroundColor: colors[idx % colors.length],
-                                  }}
-                                />
-                                <span className="text-[9px] text-slate-600">{row.year}</span>
-                              </div>
-                            )
-                          })}
-                        </div>
-                      </div>
                     </div>
 
-                    {/* OBSERVAÇÕES E ASSINATURA */}
+                    {/* OBSERVAÇÕES (COM QUADRO RESUMO EM TABELA + TABELA DE EDIFICAÇÕES + GRÁFICO TOTAL/ADIÇÕES/REMOÇÕES) */}
                     <div className="report-sheet p-4 text-[11px] rounded space-y-3">
                       <div className="border border-black">
                         <div className="bg-[#BDD7EE] border-b border-black px-2 py-1 font-bold">OBSERVAÇÕES:</div>
-                        <div className="p-3 space-y-2.5 leading-relaxed">
+                        <div className="p-3 space-y-3 leading-relaxed">
                           <p
                             contentEditable
                             suppressContentEditableWarning
@@ -1711,6 +1793,70 @@ export default function App() {
                           >
                             {activeItem.introText}
                           </p>
+
+                          {/* Quadro Resumo das Situações em Tabela */}
+                          <table className="w-full border-collapse border border-slate-500 text-[10px]">
+                            <tbody>
+                              {groupMeta.slice(0, 3).map((g) => {
+                                const list = activeItem.interferences.filter(
+                                  (i) => i.group === g.key && i.selected
+                                )
+                                return (
+                                  <tr key={g.key}>
+                                    <td className="border border-slate-500 bg-[#E8F1F8] font-bold text-[#0F3D5E] p-1.5 w-36 align-top">
+                                      {g.label}
+                                    </td>
+                                    <td className="border border-slate-500 p-1.5 align-top">
+                                      <ul className="list-disc pl-4 space-y-0.5">
+                                        {list.length > 0 ? (
+                                          list.map((i) => <li key={i.id}>{i.findingText}</li>)
+                                        ) : (
+                                          <li className="italic text-slate-500">Sem interferência selecionada.</li>
+                                        )}
+                                      </ul>
+                                    </td>
+                                  </tr>
+                                )
+                              })}
+                            </tbody>
+                          </table>
+
+                          {/* Quantitativo de Edificações (Tabela + Gráfico Agrupado: Total, Adições e Remoções) */}
+                          <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-start pt-1">
+                            <div className="md:col-span-5">
+                              <div className="font-bold text-[10px] text-[#0F3D5E] mb-1">
+                                Tabela Resumo da Evolução das Edificações
+                              </div>
+                              <table className="w-full border-collapse border border-slate-400 text-[10px] text-center">
+                                <thead className="bg-[#00897B] text-white">
+                                  <tr>
+                                    <th className="border border-slate-300 px-1 py-1">Ano</th>
+                                    <th className="border border-slate-300 px-1 py-1">Adições</th>
+                                    <th className="border border-slate-300 px-1 py-1">Remoções</th>
+                                    <th className="border border-slate-300 px-1 py-1">Total</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {activeItem.occupancy.map((r, i) => (
+                                    <tr key={i}>
+                                      <td className="border border-slate-300 px-1 py-0.5 font-semibold">{r.year}</td>
+                                      <td className="border border-slate-300 px-1 py-0.5 text-emerald-700 font-semibold">+{r.added}</td>
+                                      <td className="border border-slate-300 px-1 py-0.5 text-rose-700 font-semibold">-{r.removed}</td>
+                                      <td className="border border-slate-300 px-1 py-0.5 font-bold">{r.total}</td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                            <div className="md:col-span-7 border border-slate-300 rounded p-1.5 bg-white">
+                              <img
+                                src={renderOccupancyChartDataUrl(activeItem)}
+                                alt="Gráfico Total, Adições e Remoções"
+                                className="w-full h-auto object-contain"
+                              />
+                            </div>
+                          </div>
+
                           <p
                             contentEditable
                             suppressContentEditableWarning
@@ -1855,28 +2001,75 @@ export default function App() {
         </div>
       )}
 
-      {/* MODAL: ZOOM LIGHTBOX PARA INSPECIONAR DETECÇÕES */}
-      {lightboxImg && (
-        <div
-          onClick={() => setLightboxImg(null)}
-          className="fixed inset-0 z-50 bg-slate-900/80 backdrop-blur-sm flex items-center justify-center p-4"
-        >
+      {/* JANELA AUXILIAR DE INSPEÇÃO AMPLIADA COM LUPA */}
+      {inspectorIdx !== null && activeItem && activeItem.histImages[inspectorIdx] && (() => {
+        const curImg = activeItem.histImages[inspectorIdx]
+        const curRow = activeItem.occupancy.find((r) => String(r.year) === String(curImg.year))
+        return (
           <div
-            onClick={(e) => e.stopPropagation()}
-            className="bg-white rounded-xl max-w-4xl w-full overflow-hidden shadow-2xl border border-slate-300"
+            onClick={() => setInspectorIdx(null)}
+            className="fixed inset-0 z-50 bg-slate-900/85 backdrop-blur-sm flex items-center justify-center p-3"
           >
-            <div className="bg-[#0F3D5E] text-white px-4 py-2 flex items-center justify-between text-xs font-bold">
-              <span>{lightboxImg.title}</span>
-              <button onClick={() => setLightboxImg(null)} className="hover:text-amber-300">
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="p-2 bg-black flex justify-center">
-              <img src={lightboxImg.src} alt={lightboxImg.title} className="max-h-[78vh] w-auto object-contain" />
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="bg-white rounded-xl max-w-6xl w-full h-[90vh] flex flex-col overflow-hidden shadow-2xl border border-slate-300"
+            >
+              <div className="bg-[#0F3D5E] text-white px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+                <div className="font-bold flex items-center gap-2">
+                  <span>Inspeção de Contagem — Ano {curImg.year}</span>
+                  {curRow && (
+                    <span className="bg-white/15 px-2 py-0.5 rounded text-amber-300">
+                      Total: {curRow.total} | +{curRow.added} Novas | -{curRow.removed} Removidas
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {[100, 150, 200, 300].map((z) => (
+                    <button
+                      key={z}
+                      onClick={() => setInspectorZoom(z)}
+                      className={`px-2 py-0.5 rounded text-[11px] font-semibold ${
+                        inspectorZoom === z ? 'bg-[#0079C1] text-white' : 'bg-white/10 hover:bg-white/20'
+                      }`}
+                    >
+                      {z}%
+                    </button>
+                  ))}
+                  <button
+                    disabled={inspectorIdx <= 0}
+                    onClick={() => setInspectorIdx((i) => (i !== null && i > 0 ? i - 1 : i))}
+                    className="ml-2 px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 disabled:opacity-40"
+                  >
+                    ← Anterior
+                  </button>
+                  <button
+                    disabled={inspectorIdx >= activeItem.histImages.length - 1}
+                    onClick={() =>
+                      setInspectorIdx((i) =>
+                        i !== null && i < activeItem.histImages.length - 1 ? i + 1 : i
+                      )
+                    }
+                    className="px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 disabled:opacity-40"
+                  >
+                    Próximo →
+                  </button>
+                  <button onClick={() => setInspectorIdx(null)} className="ml-2 hover:text-amber-300">
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+              <div className="flex-1 overflow-auto bg-slate-950 p-4 flex items-start justify-start">
+                <img
+                  src={curImg.annotatedDataUrl || curImg.dataUrl}
+                  alt={curImg.label}
+                  style={{ width: `${inspectorZoom}%`, maxWidth: 'none' }}
+                  className="mx-auto rounded shadow-lg"
+                />
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        )
+      })()}
 
       {/* TOAST */}
       {toast && (
