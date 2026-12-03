@@ -26,15 +26,25 @@ export interface ThresholdPreviewPoint {
   avgCount: number
   minCount: number
   maxCount: number
-  stabilityScore: number // 0..100 (higher = more consistent across years)
+  stabilityScore: number
+}
+
+export interface AreaPreviewPoint {
+  minAreaPx: number
+  avgCount: number
+  minCount: number
+  maxCount: number
+  stabilityScore: number
 }
 
 export interface ConfidenceProfileAnalysis {
   recommendedMin: number
   recommendedMax: number
   suggestedThreshold: number
+  suggestedMinArea: number
   totalCandidates: number
   distribution: ThresholdPreviewPoint[]
+  areaDistribution: AreaPreviewPoint[]
   summary: string
 }
 
@@ -73,10 +83,6 @@ function rgbToHsv(r: number, g: number, b: number): [number, number, number] {
   return [h, s, max]
 }
 
-/**
- * Computes 2%-98% per-channel percentile bounds to remove atmospheric haze / blue tint
- * differences between Google Earth Pro historical dates (e.g., hazy 2024 vs crisp 2018).
- */
 function computeChannelStretch(data: Uint8ClampedArray, totalPx: number) {
   const histR = new Uint32Array(256)
   const histG = new Uint32Array(256)
@@ -127,9 +133,6 @@ function computeChannelStretch(data: Uint8ClampedArray, totalPx: number) {
   }
 }
 
-/**
- * Extracts all candidate building blobs above a low floor (0.38) with radiometric normalization.
- */
 async function extractBuildingCandidates(
   dataUrl: string,
   minAreaPx: number,
@@ -339,28 +342,24 @@ async function extractBuildingCandidates(
 }
 
 /**
- * Pre-analyzes all uploaded images to compute the real confidence distribution and recommend
- * the optimal confidence interval + threshold (balancing precision and cross-year stability).
+ * Pre-analyzes all uploaded images for BOTH optimal Confidence Threshold AND optimal Min Pixel Area.
  */
 export async function analyzeConfidenceProfile(
   images: Array<{ year: string; dataUrl: string }>,
-  minAreaPx = DEFAULT_DETECTION_OPTIONS.minAreaPx,
+  currentMinAreaPx = DEFAULT_DETECTION_OPTIONS.minAreaPx,
   maxAreaPx = DEFAULT_DETECTION_OPTIONS.maxAreaPx
 ): Promise<ConfidenceProfileAnalysis> {
-  const perImageCandidates: DetectedBuilding[][] = []
-  const allScores: number[] = []
-
+  // Scan with a wide pixel floor (10px) so we can preview both confidence & min-area distributions in one pass
+  const perImageAll: DetectedBuilding[][] = []
   for (const item of images) {
-    const { candidates } = await extractBuildingCandidates(item.dataUrl, minAreaPx, maxAreaPx)
-    perImageCandidates.push(candidates)
-    candidates.forEach((c) => allScores.push(c.confidence))
+    const { candidates } = await extractBuildingCandidates(item.dataUrl, 10, maxAreaPx)
+    perImageAll.push(candidates)
   }
 
-  const thresholds = [0.46, 0.50, 0.54, 0.58, 0.62, 0.66, 0.70, 0.74]
-  const distribution: ThresholdPreviewPoint[] = thresholds.map((th) => {
-    const counts = perImageCandidates.map(
-      (list) => list.filter((b) => b.confidence >= th).length
-    )
+  const perImageAtArea = perImageAll.map((list) => list.filter((b) => b.area >= currentMinAreaPx))
+  const allScores = perImageAtArea.flat().map((b) => b.confidence)
+
+  const calcStats = (counts: number[]) => {
     const avg = counts.reduce((a, b) => a + b, 0) / Math.max(1, counts.length)
     const minC = Math.min(...counts)
     const maxC = Math.max(...counts)
@@ -368,20 +367,18 @@ export async function analyzeConfidenceProfile(
       counts.reduce((acc, c) => acc + Math.pow(c - avg, 2), 0) / Math.max(1, counts.length)
     const cv = avg > 0 ? Math.sqrt(variance) / avg : 1.5
     const stabilityScore = Math.max(0, Math.min(100, Math.round((1 - Math.min(1, cv)) * 100)))
-    return {
-      threshold: th,
-      avgCount: Math.round(avg),
-      minCount: minC,
-      maxCount: maxC,
-      stabilityScore,
-    }
-  })
+    return { avgCount: Math.round(avg), minCount: minC, maxCount: maxC, stabilityScore }
+  }
 
-  // Choose optimal threshold: non-zero average count (preferring 10..250) with highest stability and knee balance
+  const thresholds = [0.46, 0.50, 0.54, 0.58, 0.62, 0.66, 0.70, 0.74]
+  const distribution: ThresholdPreviewPoint[] = thresholds.map((th) => ({
+    threshold: th,
+    ...calcStats(perImageAtArea.map((list) => list.filter((b) => b.confidence >= th).length)),
+  }))
+
   const viable = distribution.filter((d) => d.avgCount >= 4)
   let best = viable[0] || distribution[2]
   let bestRank = -Infinity
-
   for (const pt of viable) {
     const countPenalty = pt.avgCount > 220 ? -25 : pt.avgCount < 8 ? -20 : 12
     const midRangeBonus = pt.threshold >= 0.54 && pt.threshold <= 0.66 ? 15 : 0
@@ -392,7 +389,29 @@ export async function analyzeConfidenceProfile(
     }
   }
 
-  // Compute recommended interval around the best threshold (45th to 80th percentile of scores)
+  // Min pixel area preview at the suggested confidence threshold
+  const areaSteps = [12, 18, 24, 32, 44, 60]
+  const areaDistribution: AreaPreviewPoint[] = areaSteps.map((minArea) => ({
+    minAreaPx: minArea,
+    ...calcStats(
+      perImageAll.map(
+        (list) => list.filter((b) => b.area >= minArea && b.confidence >= best.threshold).length
+      )
+    ),
+  }))
+
+  const viableArea = areaDistribution.filter((a) => a.avgCount >= 4)
+  let bestArea = viableArea[0] || areaDistribution[1]
+  let bestAreaRank = -Infinity
+  for (const pt of viableArea) {
+    const midBonus = pt.minAreaPx >= 18 && pt.minAreaPx <= 32 ? 12 : 0
+    const rank = pt.stabilityScore + midBonus
+    if (rank > bestAreaRank) {
+      bestAreaRank = rank
+      bestArea = pt
+    }
+  }
+
   const sortedScores = [...allScores].sort((a, b) => a - b)
   const p45 = sortedScores[Math.floor(sortedScores.length * 0.45)] ?? 0.54
   const p80 = sortedScores[Math.floor(sortedScores.length * 0.80)] ?? 0.66
@@ -402,16 +421,77 @@ export async function analyzeConfidenceProfile(
   const summary =
     allScores.length === 0
       ? 'Nenhum candidato encontrado. Tente diminuir o Tamanho Mínimo.'
-      : `Faixa ideal para estas ${images.length} imagem(ns): ${recMin.toFixed(2)} a ${recMax.toFixed(2)} (sugerido: ${best.threshold.toFixed(2)}, média de ~${best.avgCount} edificações/ano com ${best.stabilityScore}% de estabilidade interanual).`
+      : `Faixa ideal: confiança ${recMin.toFixed(2)}–${recMax.toFixed(2)} (sugerido ${best.threshold.toFixed(2)}) e tamanho mínimo ${bestArea.minAreaPx} px² (~${best.avgCount} edificações/ano, estabilidade ${best.stabilityScore}%).`
 
   return {
     recommendedMin: recMin,
     recommendedMax: recMax,
     suggestedThreshold: best.threshold,
+    suggestedMinArea: bestArea.minAreaPx,
     totalCandidates: allScores.length,
     distribution,
+    areaDistribution,
     summary,
   }
+}
+
+export async function renderAnnotatedDetectionImage(
+  dataUrl: string,
+  yearLabel: string,
+  buildings: DetectedBuilding[],
+  minConfidence: number,
+  delta?: { added: number; removed: number }
+): Promise<string> {
+  const img = await loadImage(dataUrl)
+  const targetW = Math.min(900, img.naturalWidth || img.width || 900)
+  const scale = targetW / (img.naturalWidth || img.width || targetW)
+  const targetH = Math.max(100, Math.round((img.naturalHeight || img.height || 600) * scale))
+
+  const outCanvas = document.createElement('canvas')
+  outCanvas.width = targetW
+  outCanvas.height = targetH
+  const ctx = outCanvas.getContext('2d')
+  if (!ctx) return dataUrl
+
+  ctx.drawImage(img, 0, 0, targetW, targetH)
+  ctx.lineWidth = 1.6
+  ctx.font = 'bold 10px Arial, sans-serif'
+
+  for (const b of buildings) {
+    ctx.strokeStyle = 'rgba(34, 211, 238, 0.85)'
+    ctx.strokeRect(b.x + 1, b.y + 1, Math.max(2, b.w - 2), Math.max(2, b.h - 2))
+    ctx.strokeStyle = '#EF4444'
+    ctx.strokeRect(b.x, b.y, b.w, b.h)
+
+    const label = b.confidence.toFixed(2)
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.68)'
+    ctx.fillRect(b.x, Math.max(0, b.y - 11), 24, 11)
+    ctx.fillStyle = '#FACC15'
+    ctx.fillText(label, b.x + 2, Math.max(9, b.y - 2))
+  }
+
+  // Top banner with Total + Novas (adições) + Removidas
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.82)'
+  ctx.fillRect(0, 0, targetW, 30)
+  ctx.fillStyle = '#FFFFFF'
+  ctx.font = 'bold 13px Arial, sans-serif'
+  ctx.textAlign = 'left'
+  ctx.fillText(`Ano ${yearLabel} (Limiar ≥ ${minConfidence.toFixed(2)})`, 10, 20)
+
+  ctx.textAlign = 'right'
+  if (delta) {
+    ctx.fillStyle = '#FACC15'
+    ctx.fillText(
+      `Total: ${buildings.length}   |   +${delta.added} Novas   |   -${delta.removed} Removidas`,
+      targetW - 10,
+      20
+    )
+  } else {
+    ctx.fillStyle = '#FACC15'
+    ctx.fillText(`Detectadas: ${buildings.length}`, targetW - 10, 20)
+  }
+
+  return outCanvas.toDataURL('image/jpeg', 0.90)
 }
 
 export async function detectBuildingsInImage(
@@ -419,51 +499,22 @@ export async function detectBuildingsInImage(
   yearLabel: string,
   options: DetectionOptions = DEFAULT_DETECTION_OPTIONS
 ): Promise<ImageDetectionResult> {
-  const { img, targetW, targetH, candidates } = await extractBuildingCandidates(
+  const { candidates } = await extractBuildingCandidates(
     dataUrl,
     options.minAreaPx,
     options.maxAreaPx
   )
-
   const filtered = candidates.filter((b) => b.confidence >= options.minConfidence)
-
-  const outCanvas = document.createElement('canvas')
-  outCanvas.width = targetW
-  outCanvas.height = targetH
-  const ctx = outCanvas.getContext('2d')
-  if (!ctx) throw new Error('Contexto Canvas indisponível.')
-
-  ctx.drawImage(img, 0, 0, targetW, targetH)
-  ctx.lineWidth = 1.6
-  ctx.font = 'bold 10px Arial, sans-serif'
-
-  for (const b of filtered) {
-    ctx.strokeStyle = 'rgba(34, 211, 238, 0.85)'
-    ctx.strokeRect(b.x + 1, b.y + 1, Math.max(2, b.w - 2), Math.max(2, b.h - 2))
-    ctx.strokeStyle = '#EF4444'
-    ctx.strokeRect(b.x, b.y, b.w, b.h)
-
-    const label = b.confidence.toFixed(2)
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.65)'
-    ctx.fillRect(b.x, Math.max(0, b.y - 11), 24, 11)
-    ctx.fillStyle = '#FACC15'
-    ctx.fillText(label, b.x + 2, Math.max(9, b.y - 2))
-  }
-
-  ctx.fillStyle = 'rgba(0, 0, 0, 0.78)'
-  ctx.fillRect(0, 0, targetW, 28)
-  ctx.fillStyle = '#FFFFFF'
-  ctx.font = 'bold 14px Arial, sans-serif'
-  ctx.textAlign = 'left'
-  ctx.fillText(`Edificações Detectadas — Ano ${yearLabel} (Limiar ≥ ${options.minConfidence.toFixed(2)})`, 10, 19)
-  ctx.textAlign = 'right'
-  ctx.fillStyle = '#FACC15'
-  ctx.fillText(`Detectadas: ${filtered.length}`, targetW - 10, 19)
-
+  const annotatedDataUrl = await renderAnnotatedDetectionImage(
+    dataUrl,
+    yearLabel,
+    filtered,
+    options.minConfidence
+  )
   return {
     buildings: filtered,
     count: filtered.length,
-    annotatedDataUrl: outCanvas.toDataURL('image/jpeg', 0.90),
+    annotatedDataUrl,
   }
 }
 

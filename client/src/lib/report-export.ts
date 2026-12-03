@@ -10,6 +10,17 @@ function xmlEsc(str: string | number): string {
     .replace(/"/g, '&quot;')
 }
 
+
+function formatHistBanner(item: UgmQueueItem, yearStr: string, idx: number): string {
+  const row = item.occupancy.find((r) => String(r.year) === String(yearStr))
+  const stats = row ? ` | Total: ${row.total} | +${row.added} Novas | -${row.removed} Removidas` : ''
+  return `MAPA HISTÓRICO ${idx + 1} — IMAGEM DE SATÉLITE (Google Earth Pro) ANO: ${yearStr}${stats}`
+}
+
+function getSortedHistImages(item: UgmQueueItem) {
+  return [...item.histImages].sort((a, b) => (parseInt(a.year, 10) || 0) - (parseInt(b.year, 10) || 0))
+}
+
 function groupHeaderLabel(group: InterferenceGroup): string {
   return group === 'fundiaria'
     ? 'SITUAÇÃO FUNDIÁRIA'
@@ -69,8 +80,8 @@ export function downloadBlob(blob: Blob, filename: string) {
  */
 export function renderOccupancyChartDataUrl(item: UgmQueueItem): string {
   const canvas = document.createElement('canvas')
-  canvas.width = 1100
-  canvas.height = 520
+  canvas.width = 1140
+  canvas.height = 500
   const ctx = canvas.getContext('2d')
   if (!ctx) return ''
 
@@ -78,30 +89,49 @@ export function renderOccupancyChartDataUrl(item: UgmQueueItem): string {
   ctx.fillRect(0, 0, canvas.width, canvas.height)
 
   ctx.fillStyle = '#0F3D5E'
-  ctx.font = 'bold 26px Arial, sans-serif'
+  ctx.font = 'bold 24px Arial, sans-serif'
   ctx.textAlign = 'center'
-  ctx.fillText('Evolução do Número de Edificações Detectadas por Ano', canvas.width / 2, 46)
+  ctx.fillText('Evolução das Edificações: Total, Adições (Novas) e Remoções por Ano', canvas.width / 2, 38)
 
-  const rows = item.occupancy
+  // Legend
+  const legendItems = [
+    { label: 'Total Existente', color: '#0F3D5E' },
+    { label: 'Adições (Novas)', color: '#16A34A' },
+    { label: 'Remoções', color: '#DC2626' },
+  ]
+  let lx = canvas.width / 2 - 250
+  ctx.font = 'bold 15px Arial, sans-serif'
+  ctx.textAlign = 'left'
+  for (const li of legendItems) {
+    ctx.fillStyle = li.color
+    ctx.fillRect(lx, 54, 18, 14)
+    ctx.fillStyle = '#1E293B'
+    ctx.fillText(li.label, lx + 24, 66)
+    lx += 175
+  }
+
+  const rows = [...item.occupancy].sort((a, b) => a.year - b.year)
   if (rows.length === 0) return canvas.toDataURL('image/png')
 
-  const padL = 80
-  const padR = 40
-  const padT = 80
-  const padB = 75
+  const padL = 75
+  const padR = 35
+  const padT = 92
+  const padB = 65
   const plotW = canvas.width - padL - padR
   const plotH = canvas.height - padT - padB
-  const maxVal = Math.max(1, ...rows.map((r) => r.total))
-  const colors = ['#440154', '#482878', '#3e4989', '#31688e', '#26828e', '#35b779', '#6ece58', '#d99b26']
+  const maxVal = Math.max(
+    1,
+    ...rows.flatMap((r) => [r.total, r.added, r.removed])
+  )
 
   ctx.strokeStyle = '#E2E8F0'
   ctx.lineWidth = 1
   ctx.fillStyle = '#475569'
   ctx.font = '14px Arial, sans-serif'
   ctx.textAlign = 'right'
-  for (let s = 0; s <= 4; s++) {
-    const val = Math.round((maxVal * s) / 4)
-    const y = padT + plotH - (plotH * s) / 4
+  for (let st = 0; st <= 4; st++) {
+    const val = Math.round((maxVal * st) / 4)
+    const y = padT + plotH - (plotH * st) / 4
     ctx.beginPath()
     ctx.moveTo(padL, y)
     ctx.lineTo(padL + plotW, y)
@@ -110,22 +140,33 @@ export function renderOccupancyChartDataUrl(item: UgmQueueItem): string {
   }
 
   const slotW = plotW / rows.length
-  const barW = Math.min(82, slotW * 0.62)
-  rows.forEach((row, i) => {
-    const h = (row.total / maxVal) * plotH
-    const x = padL + i * slotW + (slotW - barW) / 2
-    const y = padT + plotH - h
-    ctx.fillStyle = colors[i % colors.length]
-    ctx.fillRect(x, y, barW, h)
+  const groupW = Math.min(130, slotW * 0.72)
+  const barW = Math.max(12, Math.floor((groupW - 10) / 3))
 
-    ctx.fillStyle = '#0F172A'
+  rows.forEach((row, i) => {
+    const gx = padL + i * slotW + (slotW - (barW * 3 + 10)) / 2
+    const series = [
+      { val: row.total, color: '#0F3D5E' },
+      { val: row.added, color: '#16A34A' },
+      { val: row.removed, color: '#DC2626' },
+    ]
+    series.forEach((sr, sIdx) => {
+      const h = (sr.val / maxVal) * plotH
+      const x = gx + sIdx * (barW + 5)
+      const y = padT + plotH - h
+      ctx.fillStyle = sr.color
+      ctx.fillRect(x, y, barW, h)
+
+      ctx.fillStyle = '#0F172A'
+      ctx.font = 'bold 13px Arial, sans-serif'
+      ctx.textAlign = 'center'
+      ctx.fillText(String(sr.val), x + barW / 2, y - 6)
+    })
+
+    ctx.fillStyle = '#1E293B'
     ctx.font = 'bold 16px Arial, sans-serif'
     ctx.textAlign = 'center'
-    ctx.fillText(String(row.total), x + barW / 2, y - 8)
-
-    ctx.fillStyle = '#334155'
-    ctx.font = '15px Arial, sans-serif'
-    ctx.fillText(String(row.year), x + barW / 2, padT + plotH + 26)
+    ctx.fillText(String(row.year), padL + i * slotW + slotW / 2, padT + plotH + 26)
   })
 
   ctx.strokeStyle = '#64748B'
@@ -293,32 +334,64 @@ export async function buildDocxBlob(item: UgmQueueItem, logoUrl: string): Promis
     })
     .join('')
 
-  // Historical Google Earth Pro Prints
-  const histPagesXml = item.histImages
+  // Historical Google Earth Pro Prints (sorted chronologically with Total / +Novas / -Removidas)
+  const histPagesXml = getSortedHistImages(item)
     .map((h, idx) => {
       const imgSrc = h.annotatedDataUrl || h.dataUrl
       const ext = imgSrc.includes('image/png') ? 'png' : 'jpeg'
       const rid = addImage(imgSrc, ext)
-      const header = `MAPA HISTÓRICO ${idx + 1} — IMAGEM DE SATÉLITE (Google Earth Pro) ANO: ${h.year}`
+      const header = formatHistBanner(item, h.year, idx)
       const body = `<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:before="40" w:after="40"/></w:pPr>${imgRun(rid, 7600000, 4950000)}</w:p>`
       return boxedPage(header, body)
     })
     .join('')
 
-  // Chart Page
-  const chartPageXml = boxedPage(
-    'EVOLUÇÃO DO NÚMERO DE EDIFICAÇÕES DETECTADAS POR ANO',
-    `<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:before="80" w:after="80"/></w:pPr>${imgRun(chartRid, 7600000, 3600000)}</w:p>`
-  )
+  const chartPageXml = ''
 
-  // Final Observations + Signature Page
+  // Final Observations Page: Summary Table + Occupancy Table + 3-Series Grouped Chart + Texts + Signature
+  const obsSummaryTable = `
+    <w:tbl>
+      <w:tblPr><w:tblW w:w="15200" w:type="dxa"/>${tblBorders}${cellMar}</w:tblPr>
+      <w:tr>
+        <w:tc><w:tcPr><w:tcW w:w="3200" w:type="dxa"/><w:shd w:val="clear" w:fill="E8F1F8"/></w:tcPr>${p('Situação Fundiária', { bold: true, size: 16, color: '0F3D5E', spaceAfter: 0 })}</w:tc>
+        <w:tc><w:tcPr><w:tcW w:w="12000" w:type="dxa"/></w:tcPr>${(fundList.length ? fundList : [{ findingText: 'Sem interferência selecionada.' }]).map((i) => p(`• ${i.findingText}`, { size: 15, spaceAfter: 15 })).join('')}</w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:tcPr><w:tcW w:w="3200" w:type="dxa"/><w:shd w:val="clear" w:fill="E8F1F8"/></w:tcPr>${p('Situação Urbanística', { bold: true, size: 16, color: '0F3D5E', spaceAfter: 0 })}</w:tc>
+        <w:tc><w:tcPr><w:tcW w:w="12000" w:type="dxa"/></w:tcPr>${(urbList.length ? urbList : [{ findingText: 'Sem interferência selecionada.' }]).map((i) => p(`• ${i.findingText}`, { size: 15, spaceAfter: 15 })).join('')}</w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:tcPr><w:tcW w:w="3200" w:type="dxa"/><w:shd w:val="clear" w:fill="E8F1F8"/></w:tcPr>${p('Situação Ambiental', { bold: true, size: 16, color: '0F3D5E', spaceAfter: 0 })}</w:tc>
+        <w:tc><w:tcPr><w:tcW w:w="12000" w:type="dxa"/></w:tcPr>${(ambList.length ? ambList : [{ findingText: 'Sem interferência selecionada.' }]).map((i) => p(`• ${i.findingText}`, { size: 15, spaceAfter: 15 })).join('')}</w:tc>
+      </w:tr>
+    </w:tbl>
+  `
+
+  const obsOccTable = `
+    <w:tbl>
+      <w:tblPr><w:tblW w:w="15200" w:type="dxa"/>${tblBorders}</w:tblPr>
+      <w:tr>
+        <w:tc><w:tcPr><w:shd w:val="clear" w:fill="00897B"/></w:tcPr>${p('Ano', { bold: true, size: 15, center: true, color: 'FFFFFF', spaceAfter: 15 })}</w:tc>
+        <w:tc><w:tcPr><w:shd w:val="clear" w:fill="00897B"/></w:tcPr>${p('Adições (Novas)', { bold: true, size: 15, center: true, color: 'FFFFFF', spaceAfter: 15 })}</w:tc>
+        <w:tc><w:tcPr><w:shd w:val="clear" w:fill="00897B"/></w:tcPr>${p('Remoções', { bold: true, size: 15, center: true, color: 'FFFFFF', spaceAfter: 15 })}</w:tc>
+        <w:tc><w:tcPr><w:shd w:val="clear" w:fill="00897B"/></w:tcPr>${p('Total Existente', { bold: true, size: 15, center: true, color: 'FFFFFF', spaceAfter: 15 })}</w:tc>
+      </w:tr>
+      ${occRowsXml}
+    </w:tbl>
+  `
+
   const obsBody =
-    p(item.introText, { size: 18, spaceAfter: 120 }) +
-    p(item.conclusionText, { size: 18, spaceAfter: 240 }) +
-    p(`Em ${item.date}`, { size: 18, center: true, spaceAfter: 120 }) +
-    p(item.author, { bold: true, size: 19, center: true, spaceAfter: 20 }) +
-    p(item.role, { size: 17, center: true, spaceAfter: 20 }) +
-    p(`Matrícula n.º ${item.reg}`, { size: 17, center: true, spaceAfter: 0 })
+    p(item.introText, { size: 17, spaceAfter: 80 }) +
+    p('Quadro Resumo das Situações:', { bold: true, size: 17, color: '0F3D5E', spaceAfter: 40 }) +
+    obsSummaryTable +
+    p('Quantitativo de Edificações (Tabela e Gráfico — Total, Adições e Remoções):', { bold: true, size: 17, color: '0F3D5E', spaceAfter: 40 }) +
+    obsOccTable +
+    `<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:before="60" w:after="60"/></w:pPr>${imgRun(chartRid, 6400000, 2800000)}</w:p>` +
+    p(item.conclusionText, { size: 17, spaceAfter: 140 }) +
+    p(`Em ${item.date}`, { size: 17, center: true, spaceAfter: 80 }) +
+    p(item.author, { bold: true, size: 18, center: true, spaceAfter: 15 }) +
+    p(item.role, { size: 16, center: true, spaceAfter: 15 }) +
+    p(`Matrícula n.º ${item.reg}`, { size: 16, center: true, spaceAfter: 0 })
 
   const obsPageXml = boxedPage('OBSERVAÇÕES:', obsBody)
 
@@ -524,8 +597,9 @@ export async function buildPdfBlob(item: UgmQueueItem, logoUrl: string): Promise
     addFooter(pageNum)
   }
 
-  for (let i = 0; i < item.histImages.length; i++) {
-    const h = item.histImages[i]
+  const sortedHist = getSortedHistImages(item)
+  for (let i = 0; i < sortedHist.length; i++) {
+    const h = sortedHist[i]
     doc.addPage()
     pageNum++
     doc.setDrawColor(15, 23, 42)
@@ -533,9 +607,9 @@ export async function buildPdfBlob(item: UgmQueueItem, logoUrl: string): Promise
     doc.setFillColor(189, 215, 238)
     doc.rect(m, m, pageW - 2 * m, 11, 'FD')
     doc.setFont('helvetica', 'bold')
-    doc.setFontSize(10)
+    doc.setFontSize(9.5)
     doc.setTextColor(15, 23, 42)
-    doc.text(`MAPA HISTÓRICO ${i + 1} — IMAGEM DE SATÉLITE (Google Earth Pro) ANO: ${h.year}`, m + 3, m + 7)
+    doc.text(formatHistBanner(item, h.year, i), m + 3, m + 7, { maxWidth: pageW - 2 * m - 6 })
     try {
       const imgSrc = h.annotatedDataUrl || h.dataUrl
       const fmt = imgSrc.includes('image/png') ? 'PNG' : 'JPEG'
@@ -546,16 +620,7 @@ export async function buildPdfBlob(item: UgmQueueItem, logoUrl: string): Promise
     addFooter(pageNum)
   }
 
-  const chartUrl = renderOccupancyChartDataUrl(item)
-  if (chartUrl) {
-    doc.addPage()
-    pageNum++
-    doc.setDrawColor(15, 23, 42)
-    doc.rect(m, m, pageW - 2 * m, pageH - 2 * m - 4)
-    doc.addImage(chartUrl, 'PNG', m + 18, m + 22, pageW - 2 * m - 36, 130)
-    addFooter(pageNum)
-  }
-
+  // OBSERVAÇÕES (Page A: Intro + Summary Table + Occupancy Table + 3-Series Grouped Chart)
   doc.addPage()
   pageNum++
   doc.setDrawColor(15, 23, 42)
@@ -567,22 +632,87 @@ export async function buildPdfBlob(item: UgmQueueItem, logoUrl: string): Promise
   doc.setTextColor(15, 23, 42)
   doc.text('OBSERVAÇÕES:', m + 3, m + 6.8)
 
-  let oy = m + 18
+  let oy = m + 16
   doc.setFont('helvetica', 'normal')
-  doc.setFontSize(9.5)
-  const introLines = doc.splitTextToSize(item.introText, pageW - 2 * m - 10)
-  doc.text(introLines, m + 5, oy)
-  oy += introLines.length * 4.8 + 6
-  const concLines = doc.splitTextToSize(item.conclusionText, pageW - 2 * m - 10)
-  doc.text(concLines, m + 5, oy)
+  doc.setFontSize(8.5)
+  const introLines = doc.splitTextToSize(item.introText, pageW - 2 * m - 8)
+  doc.text(introLines, m + 4, oy)
+  oy += introLines.length * 3.8 + 4
 
-  const sy = pageH - 42
+  // Summary Table inside OBSERVAÇÕES
+  const sumW = pageW - 2 * m - 8
+  const col1W = 46
+  for (const sec of sections) {
+    const txt = sec.list.length > 0 ? sec.list.map((i) => `• ${i.findingText}`).join('  ') : '• Sem interferência selecionada.'
+    const lines = doc.splitTextToSize(txt, sumW - col1W - 4)
+    const rowH = Math.max(7, lines.length * 3.4 + 3)
+    doc.setFillColor(232, 241, 248)
+    doc.rect(m + 4, oy, col1W, rowH, 'FD')
+    doc.rect(m + 4 + col1W, oy, sumW - col1W, rowH)
+    doc.setFont('helvetica', 'bold')
+    doc.setFontSize(7.5)
+    doc.setTextColor(15, 61, 94)
+    doc.text(sec.title.replace(':', ''), m + 6, oy + 4.5)
+    doc.setFont('helvetica', 'normal')
+    doc.setTextColor(15, 23, 42)
+    doc.text(lines, m + 4 + col1W + 2, oy + 4.2)
+    oy += rowH
+  }
+  oy += 4
+
+  // Side-by-side Occupancy Table (left 36%) + 3-Series Grouped Chart (right 64%)
+  const occLeftW = sumW * 0.36
+  const chartRightW = sumW * 0.62
+  const chartUrl = renderOccupancyChartDataUrl(item)
+  const blockStartY = oy
+
+  if (item.occupancy.length > 0) {
+    const cols = [occLeftW * 0.22, occLeftW * 0.26, occLeftW * 0.26, occLeftW * 0.26]
+    doc.setFillColor(0, 137, 123)
+    doc.rect(m + 4, oy, occLeftW, 5.5, 'F')
+    doc.setTextColor(255, 255, 255)
+    doc.setFont('helvetica', 'bold')
+    doc.setFontSize(7.5)
+    let cx = m + 4
+    ;['Ano', 'Novas', 'Remov.', 'Total'].forEach((h, idx) => {
+      doc.text(h, cx + cols[idx] / 2, oy + 3.8, { align: 'center' })
+      cx += cols[idx]
+    })
+    oy += 5.5
+    doc.setTextColor(15, 23, 42)
+    doc.setFont('helvetica', 'normal')
+    for (const row of item.occupancy.slice(0, 8)) {
+      doc.rect(m + 4, oy, occLeftW, 5)
+      cx = m + 4
+      ;[row.year, row.added, row.removed, row.total].forEach((val, idx) => {
+        doc.text(String(val), cx + cols[idx] / 2, oy + 3.5, { align: 'center' })
+        cx += cols[idx]
+      })
+      oy += 5
+    }
+  }
+
+  if (chartUrl) {
+    try {
+      doc.addImage(chartUrl, 'PNG', m + 4 + occLeftW + 4, blockStartY, chartRightW, 66)
+    } catch {
+      // ignore
+    }
+  }
+
+  const afterChartY = Math.max(oy + 6, blockStartY + 70)
+  doc.setFont('helvetica', 'normal')
+  doc.setFontSize(8.2)
+  const concLines = doc.splitTextToSize(item.conclusionText, sumW)
+  doc.text(concLines, m + 4, Math.min(afterChartY, pageH - 42))
+
+  const sy = pageH - 28
+  doc.setFontSize(8.5)
   doc.text(`Em ${item.date}`, pageW / 2, sy, { align: 'center' })
   doc.setFont('helvetica', 'bold')
-  doc.text(item.author, pageW / 2, sy + 9, { align: 'center' })
+  doc.text(item.author, pageW / 2, sy + 5, { align: 'center' })
   doc.setFont('helvetica', 'normal')
-  doc.text(item.role, pageW / 2, sy + 14.5, { align: 'center' })
-  doc.text(`Matrícula n.º ${item.reg}`, pageW / 2, sy + 20, { align: 'center' })
+  doc.text(`${item.role} — Matrícula n.º ${item.reg}`, pageW / 2, sy + 9.5, { align: 'center' })
   addFooter(pageNum)
 
   return doc.output('blob')
@@ -805,17 +935,18 @@ export async function buildAllReportPngPages(
     })
   }
 
-  // ===== HISTORICAL GOOGLE EARTH PRO PAGES =====
-  for (let i = 0; i < item.histImages.length; i++) {
-    const hi = item.histImages[i]
+  // ===== HISTORICAL GOOGLE EARTH PRO PAGES (with Total / +Novas / -Removidas) =====
+  const sortedHist = getSortedHistImages(item)
+  for (let i = 0; i < sortedHist.length; i++) {
+    const hi = sortedHist[i]
     pageNum++
     const { c, ctx } = makePageCanvas()
     ctx.fillStyle = '#BDD7EE'
     ctx.fillRect(m, m, w, 64)
     ctx.strokeRect(m, m, w, 64)
     ctx.fillStyle = '#0F172A'
-    ctx.font = 'bold 23px Arial, sans-serif'
-    ctx.fillText(`MAPA HISTÓRICO ${i + 1} — IMAGEM DE SATÉLITE (Google Earth Pro) ANO: ${hi.year}`, m + 18, m + 41)
+    ctx.font = 'bold 22px Arial, sans-serif'
+    ctx.fillText(formatHistBanner(item, hi.year, i), m + 18, m + 41)
 
     const img = await loadHtmlImage(hi.annotatedDataUrl || hi.dataUrl)
     if (img) {
@@ -833,27 +964,7 @@ export async function buildAllReportPngPages(
     })
   }
 
-  // ===== OCCUPANCY CHART PAGE =====
-  const chartUrl = renderOccupancyChartDataUrl(item)
-  if (chartUrl) {
-    pageNum++
-    const { c, ctx } = makePageCanvas()
-    ctx.fillStyle = '#BDD7EE'
-    ctx.fillRect(m, m, w, 64)
-    ctx.strokeRect(m, m, w, 64)
-    ctx.fillStyle = '#0F172A'
-    ctx.font = 'bold 23px Arial, sans-serif'
-    ctx.fillText('EVOLUÇÃO DO NÚMERO DE EDIFICAÇÕES DETECTADAS POR ANO', m + 18, m + 41)
-    const chartImg = await loadHtmlImage(chartUrl)
-    if (chartImg) ctx.drawImage(chartImg, m + 140, m + 140, w - 280, h - 240)
-    drawFooter(ctx, pageNum)
-    pages.push({
-      filename: `Pag${pad2(pageNum)}_Grafico_Ocupacao.png`,
-      blob: await canvasToPngBlob(c),
-    })
-  }
-
-  // ===== FINAL OBSERVATIONS & SIGNATURE PAGE =====
+  // ===== FINAL OBSERVATIONS PAGE (Summary Table + Occupancy Table + 3-Series Grouped Chart + Signature) =====
   {
     pageNum++
     const { c, ctx } = makePageCanvas()
@@ -864,20 +975,83 @@ export async function buildAllReportPngPages(
     ctx.font = 'bold 24px Arial, sans-serif'
     ctx.fillText('OBSERVAÇÕES:', m + 18, m + 42)
 
-    ctx.font = '22px Arial, sans-serif'
-    let oy = m + 120
-    oy = drawWrappedCanvasText(ctx, item.introText, m + 36, oy, w - 72, 34) + 28
-    drawWrappedCanvasText(ctx, item.conclusionText, m + 36, oy, w - 72, 34)
+    let oy = m + 100
+    ctx.font = '19px Arial, sans-serif'
+    oy = drawWrappedCanvasText(ctx, item.introText, m + 28, oy, w - 56, 26) + 16
+
+    // Summary Table
+    const sumSecs = [
+      { title: 'Situação Fundiária', list: item.interferences.filter((i) => i.group === 'fundiaria' && i.selected) },
+      { title: 'Situação Urbanística', list: item.interferences.filter((i) => i.group === 'urbanistica' && i.selected) },
+      { title: 'Situação Ambiental', list: item.interferences.filter((i) => i.group === 'ambiental' && i.selected) },
+    ]
+    for (const sec of sumSecs) {
+      const txt = sec.list.length ? sec.list.map((i) => `• ${i.findingText}`).join('   ') : '• Sem interferência selecionada.'
+      ctx.fillStyle = '#E8F1F8'
+      ctx.fillRect(m + 28, oy, 290, 56)
+      ctx.strokeStyle = '#334155'
+      ctx.lineWidth = 1.2
+      ctx.strokeRect(m + 28, oy, 290, 56)
+      ctx.strokeRect(m + 318, oy, w - 346, 56)
+      ctx.fillStyle = '#0F3D5E'
+      ctx.font = 'bold 17px Arial, sans-serif'
+      ctx.fillText(sec.title, m + 40, oy + 34)
+      ctx.fillStyle = '#0F172A'
+      ctx.font = '15px Arial, sans-serif'
+      drawWrappedCanvasText(ctx, txt.slice(0, 260), m + 330, oy + 22, w - 370, 19)
+      oy += 56
+    }
+
+    oy += 22
+    const occLeftW = Math.round((w - 56) * 0.36)
+    const chartRightW = w - 56 - occLeftW - 24
+    const blockY = oy
+
+    // Occupancy Table on Left
+    if (item.occupancy.length > 0) {
+      const colW = occLeftW / 4
+      ctx.fillStyle = '#00897B'
+      ctx.fillRect(m + 28, oy, occLeftW, 34)
+      ctx.fillStyle = '#FFFFFF'
+      ctx.font = 'bold 16px Arial, sans-serif'
+      ctx.textAlign = 'center'
+      ;['Ano', 'Novas', 'Remov.', 'Total'].forEach((hdr, i) => {
+        ctx.fillText(hdr, m + 28 + colW * i + colW / 2, oy + 23)
+      })
+      oy += 34
+      ctx.font = '16px Arial, sans-serif'
+      for (const row of item.occupancy.slice(0, 8)) {
+        ctx.strokeStyle = '#94A3B8'
+        ctx.strokeRect(m + 28, oy, occLeftW, 30)
+        ctx.fillStyle = '#0F172A'
+        ;[row.year, row.added, row.removed, row.total].forEach((val, i) => {
+          ctx.fillText(String(val), m + 28 + colW * i + colW / 2, oy + 21)
+        })
+        oy += 30
+      }
+      ctx.textAlign = 'left'
+    }
+
+    // 3-Series Grouped Chart on Right
+    const chartUrl = renderOccupancyChartDataUrl(item)
+    const chartImg = await loadHtmlImage(chartUrl)
+    if (chartImg) {
+      ctx.drawImage(chartImg, m + 28 + occLeftW + 24, blockY, chartRightW, 430)
+    }
+
+    const afterY = Math.max(oy + 24, blockY + 448)
+    ctx.fillStyle = '#0F172A'
+    ctx.font = '18px Arial, sans-serif'
+    drawWrappedCanvasText(ctx, item.conclusionText, m + 28, Math.min(afterY, m + h - 220), w - 56, 25)
 
     ctx.textAlign = 'center'
-    const sy = m + h - 210
-    ctx.font = '22px Arial, sans-serif'
+    const sy = m + h - 135
+    ctx.font = '19px Arial, sans-serif'
     ctx.fillText(`Em ${item.date}`, W / 2, sy)
-    ctx.font = 'bold 24px Arial, sans-serif'
-    ctx.fillText(item.author, W / 2, sy + 56)
-    ctx.font = '21px Arial, sans-serif'
-    ctx.fillText(item.role, W / 2, sy + 92)
-    ctx.fillText(`Matrícula n.º ${item.reg}`, W / 2, sy + 126)
+    ctx.font = 'bold 21px Arial, sans-serif'
+    ctx.fillText(item.author, W / 2, sy + 36)
+    ctx.font = '18px Arial, sans-serif'
+    ctx.fillText(`${item.role} — Matrícula n.º ${item.reg}`, W / 2, sy + 66)
 
     drawFooter(ctx, pageNum)
     pages.push({
