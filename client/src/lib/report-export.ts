@@ -1,6 +1,6 @@
 import JSZip from 'jszip'
 import { jsPDF } from 'jspdf'
-import { sortInterferencesOfficial, type UgmQueueItem } from '@/types/ugm'
+import { sortInterferencesOfficial, type InterferenceGroup, type UgmQueueItem } from '@/types/ugm'
 
 function xmlEsc(str: string | number): string {
   return String(str ?? '')
@@ -8,6 +8,16 @@ function xmlEsc(str: string | number): string {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
+}
+
+function groupHeaderLabel(group: InterferenceGroup): string {
+  return group === 'fundiaria'
+    ? 'SITUAÇÃO FUNDIÁRIA'
+    : group === 'urbanistica'
+    ? 'SITUAÇÃO URBANÍSTICA'
+    : group === 'ambiental'
+    ? 'SITUAÇÃO AMBIENTAL'
+    : 'OUTRA CAMADA'
 }
 
 async function fetchImageAsDataUrl(url: string): Promise<string> {
@@ -34,6 +44,12 @@ function loadHtmlImage(src: string): Promise<HTMLImageElement | null> {
     img.onload = () => resolve(img)
     img.onerror = () => resolve(null)
     img.src = src
+  })
+}
+
+function canvasToPngBlob(canvas: HTMLCanvasElement): Promise<Blob> {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('Falha ao gerar PNG'))), 'image/png')
   })
 }
 
@@ -78,7 +94,6 @@ export function renderOccupancyChartDataUrl(item: UgmQueueItem): string {
   const maxVal = Math.max(1, ...rows.map((r) => r.total))
   const colors = ['#440154', '#482878', '#3e4989', '#31688e', '#26828e', '#35b779', '#6ece58', '#d99b26']
 
-  // Horizontal grid lines
   ctx.strokeStyle = '#E2E8F0'
   ctx.lineWidth = 1
   ctx.fillStyle = '#475569'
@@ -94,7 +109,6 @@ export function renderOccupancyChartDataUrl(item: UgmQueueItem): string {
     ctx.fillText(String(val), padL - 10, y + 5)
   }
 
-  // Bars
   const slotW = plotW / rows.length
   const barW = Math.min(82, slotW * 0.62)
   rows.forEach((row, i) => {
@@ -114,7 +128,6 @@ export function renderOccupancyChartDataUrl(item: UgmQueueItem): string {
     ctx.fillText(String(row.year), x + barW / 2, padT + plotH + 26)
   })
 
-  // Axes
   ctx.strokeStyle = '#64748B'
   ctx.lineWidth = 1.5
   ctx.beginPath()
@@ -126,11 +139,15 @@ export function renderOccupancyChartDataUrl(item: UgmQueueItem): string {
   return canvas.toDataURL('image/png')
 }
 
+// ============================================================================
+// 1. WORD (.DOCX) — SAME OFFICIAL BORDERED LANDSCAPE LAYOUT AS PDF
+// ============================================================================
 export async function buildDocxBlob(item: UgmQueueItem, logoUrl: string): Promise<Blob> {
   const zip = new JSZip()
   const media: Array<{ filename: string; b64: string }> = []
   const rels: string[] = []
   let rIdCounter = 1
+  let docPrId = 1
 
   const addImage = (dataUrl: string, ext = 'jpeg'): string | null => {
     if (!dataUrl || !dataUrl.includes('base64,')) return null
@@ -151,101 +168,174 @@ export async function buildDocxBlob(item: UgmQueueItem, logoUrl: string): Promis
   const chartDataUrl = renderOccupancyChartDataUrl(item)
   const chartRid = addImage(chartDataUrl, 'png')
 
-  const imgParagraph = (rId: string | null, cx = 5400000, cy = 3200000) => {
+  const imgRun = (rId: string | null, cx: number, cy: number) => {
     if (!rId) return ''
-    return `<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${cx}" cy="${cy}"/><wp:docPr id="1" name="Picture"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="0" name="img"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="${rId}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>`
+    const id = docPrId++
+    return `<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${cx}" cy="${cy}"/><wp:docPr id="${id}" name="Pic${id}"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="${id}" name="img${id}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="${rId}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>`
   }
 
-  const p = (text: string | number, bold = false, size = 20, center = false) =>
-    `<w:p>${center ? '<w:pPr><w:jc w:val="center"/></w:pPr>' : ''}<w:r><w:rPr>${bold ? '<w:b/>' : ''}<w:sz w:val="${size}"/></w:rPr><w:t xml:space="preserve">${xmlEsc(text)}</w:t></w:r></w:p>`
+  const p = (text: string | number, opts?: { bold?: boolean; size?: number; center?: boolean; color?: string; spaceAfter?: number }) => {
+    const bold = opts?.bold ? '<w:b/>' : ''
+    const size = opts?.size ?? 17
+    const color = opts?.color ? `<w:color w:val="${opts.color}"/>` : ''
+    const jc = opts?.center ? '<w:jc w:val="center"/>' : ''
+    const sp = `<w:spacing w:before="0" w:after="${opts?.spaceAfter ?? 40}"/>`
+    return `<w:p><w:pPr>${jc}${sp}</w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>${bold}${color}<w:sz w:val="${size}"/></w:rPr><w:t xml:space="preserve">${xmlEsc(text)}</w:t></w:r></w:p>`
+  }
+
+  const tblBorders = `<w:tblBorders><w:top w:val="single" w:sz="6" w:color="0F172A"/><w:left w:val="single" w:sz="6" w:color="0F172A"/><w:bottom w:val="single" w:sz="6" w:color="0F172A"/><w:right w:val="single" w:sz="6" w:color="0F172A"/><w:insideH w:val="single" w:sz="4" w:color="0F172A"/><w:insideV w:val="single" w:sz="4" w:color="0F172A"/></w:tblBorders>`
+  const cellMar = `<w:tblCellMar><w:top w:w="70" w:type="dxa"/><w:left w:w="100" w:type="dxa"/><w:bottom w:w="70" w:type="dxa"/><w:right w:w="100" w:type="dxa"/></w:tblCellMar>`
 
   const fundList = item.interferences.filter((i) => i.group === 'fundiaria' && i.selected)
   const urbList = item.interferences.filter((i) => i.group === 'urbanistica' && i.selected)
   const ambList = item.interferences.filter((i) => i.group === 'ambiental' && i.selected)
-  const otherList = item.interferences.filter((i) => i.group === 'outras' && i.selected)
   const selectedAll = sortInterferencesOfficial(item.interferences.filter((i) => i.selected))
 
+  const occRowsXml = item.occupancy
+    .map(
+      (r) =>
+        `<w:tr><w:tc>${p(r.year, { size: 15, center: true, spaceAfter: 15 })}</w:tc><w:tc>${p(r.added, { size: 15, center: true, spaceAfter: 15 })}</w:tc><w:tc>${p(r.removed, { size: 15, center: true, spaceAfter: 15 })}</w:tc><w:tc>${p(r.total, { bold: true, size: 15, center: true, spaceAfter: 15 })}</w:tc></w:tr>`
+    )
+    .join('')
+
+  // PAGE 1: Official 2-column bordered table matching PDF layout
+  const page1Table = `
+    <w:tbl>
+      <w:tblPr><w:tblW w:w="15600" w:type="dxa"/>${tblBorders}${cellMar}</w:tblPr>
+      <w:tblGrid><w:gridCol w:w="9050"/><w:gridCol w:w="6550"/></w:tblGrid>
+      <w:tr>
+        <w:tc>
+          <w:tcPr><w:tcW w:w="12200" w:type="dxa"/><w:shd w:val="clear" w:fill="FFFFFF"/></w:tcPr>
+          <w:tbl>
+            <w:tblPr><w:tblW w:w="100%" w:type="pct"/><w:tblBorders><w:top w:val="none"/><w:left w:val="none"/><w:bottom w:val="none"/><w:right w:val="none"/><w:insideH w:val="none"/><w:insideV w:val="none"/></w:tblBorders></w:tblPr>
+            <w:tr>
+              <w:tc><w:tcPr><w:tcW w:w="2100" w:type="dxa"/></w:tcPr><w:p><w:pPr><w:spacing w:before="0" w:after="0"/></w:pPr>${imgRun(logoRid, 1280000, 480000)}</w:p></w:tc>
+              <w:tc>
+                ${p('Secretaria de Estado de Proteção da Ordem Urbanística do Distrito Federal', { size: 16, spaceAfter: 15 })}
+                ${p('Unidade de Geoprocessamento e Monitoramento – UGMON', { size: 16, spaceAfter: 25 })}
+                ${p(`RELATÓRIO DE CARACTERIZAÇÃO DE ÁREA DE FISCALIZAÇÃO N.º UGM ${item.ugmNumber}/${item.ugmYear}`, { bold: true, size: 19, color: '0F3D5E', spaceAfter: 0 })}
+              </w:tc>
+            </w:tr>
+          </w:tbl>
+        </w:tc>
+        <w:tc>
+          <w:tcPr><w:tcW w:w="3400" w:type="dxa"/><w:shd w:val="clear" w:fill="BDD7EE"/></w:tcPr>
+          ${p(item.date, { bold: true, size: 18, center: true, spaceAfter: 60 })}
+          ${p(`Processo SEI: ${item.seiProcess}`, { bold: true, size: 16, center: true, spaceAfter: 0 })}
+        </w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc>
+          <w:tcPr><w:gridSpan w:val="2"/><w:shd w:val="clear" w:fill="E8F1F8"/></w:tcPr>
+          ${p(`Endereço: ${item.address}`, { bold: true, size: 18, spaceAfter: 0 })}
+        </w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc>
+          <w:tcPr><w:tcW w:w="9050" w:type="dxa"/></w:tcPr>
+          ${p('MAPA 1: SITUAÇÃO', { bold: true, size: 18, color: '0F3D5E', spaceAfter: 40 })}
+          <w:p><w:pPr><w:jc w:val="center"/><w:spacing w:before="0" w:after="60"/></w:pPr>${imgRun(sitRid, 5400000, 3400000)}</w:p>
+          ${p(`Área de Monitoramento: ${item.metrics.areaHa > 0 ? item.metrics.areaHa.toFixed(2).replace('.', ',') + ' ha' : 'Ponto'}`, { bold: true, size: 16, spaceAfter: 20 })}
+          ${p(`Coordenadas: ${item.metrics.coordsText}`, { size: 16, spaceAfter: 0 })}
+        </w:tc>
+        <w:tc>
+          <w:tcPr><w:tcW w:w="6550" w:type="dxa"/></w:tcPr>
+          ${p('SITUAÇÃO FUNDIÁRIA:', { bold: true, size: 16, color: '0F3D5E', spaceAfter: 20 })}
+          ${(fundList.length ? fundList : [{ findingText: 'Sem interferência selecionada.' }]).map((i) => p(`• ${i.findingText}`, { size: 15, spaceAfter: 20 })).join('')}
+          ${p('SITUAÇÃO URBANÍSTICA:', { bold: true, size: 16, color: '0F3D5E', spaceAfter: 20 })}
+          ${(urbList.length ? urbList : [{ findingText: 'Sem interferência selecionada.' }]).map((i) => p(`• ${i.findingText}`, { size: 15, spaceAfter: 20 })).join('')}
+          ${p('SITUAÇÃO AMBIENTAL:', { bold: true, size: 16, color: '0F3D5E', spaceAfter: 20 })}
+          ${(ambList.length ? ambList : [{ findingText: 'Sem interferência selecionada.' }]).map((i) => p(`• ${i.findingText}`, { size: 15, spaceAfter: 20 })).join('')}
+          ${p('PERFIL DA OCUPAÇÃO (Google Earth Pro):', { bold: true, size: 16, color: '0F3D5E', spaceAfter: 25 })}
+          <w:tbl>
+            <w:tblPr><w:tblW w:w="6300" w:type="dxa"/>${tblBorders}</w:tblPr>
+            <w:tr>
+              <w:tc><w:tcPr><w:shd w:val="clear" w:fill="00897B"/></w:tcPr>${p('Ano', { bold: true, size: 15, center: true, color: 'FFFFFF', spaceAfter: 15 })}</w:tc>
+              <w:tc><w:tcPr><w:shd w:val="clear" w:fill="00897B"/></w:tcPr>${p('Novas', { bold: true, size: 15, center: true, color: 'FFFFFF', spaceAfter: 15 })}</w:tc>
+              <w:tc><w:tcPr><w:shd w:val="clear" w:fill="00897B"/></w:tcPr>${p('Remov.', { bold: true, size: 15, center: true, color: 'FFFFFF', spaceAfter: 15 })}</w:tc>
+              <w:tc><w:tcPr><w:shd w:val="clear" w:fill="00897B"/></w:tcPr>${p('Total', { bold: true, size: 15, center: true, color: 'FFFFFF', spaceAfter: 15 })}</w:tc>
+            </w:tr>
+            ${occRowsXml}
+          </w:tbl>
+        </w:tc>
+      </w:tr>
+    </w:tbl>
+    ${p(`Relatório UGM nº ${item.ugmNumber}/${item.ugmYear} – Pág. 1`, { size: 15, center: true, color: '475569', spaceAfter: 0 })}
+  `
+
+  let pageNum = 1
+  const boxedPage = (headerTitle: string, bodyXml: string) => {
+    pageNum++
+    return `
+      <w:p><w:r><w:br w:type="page"/></w:r></w:p>
+      <w:tbl>
+        <w:tblPr><w:tblW w:w="15600" w:type="dxa"/>${tblBorders}${cellMar}</w:tblPr>
+        <w:tr>
+          <w:tc><w:tcPr><w:shd w:val="clear" w:fill="BDD7EE"/></w:tcPr>${p(headerTitle, { bold: true, size: 19, color: '0F172A', spaceAfter: 0 })}</w:tc>
+        </w:tr>
+        <w:tr>
+          <w:tc>${bodyXml}</w:tc>
+        </w:tr>
+      </w:tbl>
+      ${p(`Relatório UGM nº ${item.ugmNumber}/${item.ugmYear} – Pág. ${pageNum}`, { size: 15, center: true, color: '475569', spaceAfter: 0 })}
+    `
+  }
+
+  // PAGES 2..N: Interference Maps (bordered with #BDD7EE header)
   const mapPagesXml = selectedAll
     .map((inf, idx) => {
       const rid = addImage(inf.mapImageDataUrl, 'jpeg')
-      const grpLabel =
-        inf.group === 'fundiaria'
-          ? 'SITUAÇÃO FUNDIÁRIA'
-          : inf.group === 'urbanistica'
-          ? 'SITUAÇÃO URBANÍSTICA'
-          : inf.group === 'ambiental'
-          ? 'SITUAÇÃO AMBIENTAL'
-          : 'OUTRA CAMADA'
-      return (
-        `<w:p><w:r><w:br w:type="page"/></w:r></w:p>` +
-        p(`MAPA ${idx + 2} - ${grpLabel}: ${inf.findingText}`, true, 22) +
-        imgParagraph(rid, 5800000, 3550000) +
-        p(`Fonte: ${inf.source}. Acessado em ${item.date}`, false, 18, true)
-      )
+      const header = `MAPA ${idx + 2} - ${groupHeaderLabel(inf.group)}: ${inf.findingText}`
+      const body =
+        `<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:before="40" w:after="60"/></w:pPr>${imgRun(rid, 8200000, 4950000)}</w:p>` +
+        p(`Fonte: ${inf.source}. Acessado em ${item.date}`, { size: 16, center: true, spaceAfter: 0 })
+      return boxedPage(header, body)
     })
     .join('')
 
+  // Historical Google Earth Pro Prints
   const histPagesXml = item.histImages
     .map((h, idx) => {
       const imgSrc = h.annotatedDataUrl || h.dataUrl
       const ext = imgSrc.includes('image/png') ? 'png' : 'jpeg'
       const rid = addImage(imgSrc, ext)
-      return (
-        `<w:p><w:r><w:br w:type="page"/></w:r></w:p>` +
-        p(`MAPA HISTÓRICO ${idx + 1} — IMAGEM DE SATÉLITE (Google Earth Pro) ANO: ${h.year}`, true, 22) +
-        imgParagraph(rid, 5600000, 3550000)
-      )
+      const header = `MAPA HISTÓRICO ${idx + 1} — IMAGEM DE SATÉLITE (Google Earth Pro) ANO: ${h.year}`
+      const body = `<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:before="40" w:after="40"/></w:pPr>${imgRun(rid, 7600000, 4950000)}</w:p>`
+      return boxedPage(header, body)
     })
     .join('')
 
-  const occRows = item.occupancy
-    .map(
-      (r) =>
-        `<w:tr><w:tc>${p(r.year, false, 18, true)}</w:tc><w:tc>${p(r.added, false, 18, true)}</w:tc><w:tc>${p(r.removed, false, 18, true)}</w:tc><w:tc>${p(r.total, true, 18, true)}</w:tc></w:tr>`
-    )
-    .join('')
+  // Chart Page
+  const chartPageXml = boxedPage(
+    'EVOLUÇÃO DO NÚMERO DE EDIFICAÇÕES DETECTADAS POR ANO',
+    `<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:before="80" w:after="80"/></w:pPr>${imgRun(chartRid, 7600000, 3600000)}</w:p>`
+  )
+
+  // Final Observations + Signature Page
+  const obsBody =
+    p(item.introText, { size: 18, spaceAfter: 120 }) +
+    p(item.conclusionText, { size: 18, spaceAfter: 240 }) +
+    p(`Em ${item.date}`, { size: 18, center: true, spaceAfter: 120 }) +
+    p(item.author, { bold: true, size: 19, center: true, spaceAfter: 20 }) +
+    p(item.role, { size: 17, center: true, spaceAfter: 20 }) +
+    p(`Matrícula n.º ${item.reg}`, { size: 17, center: true, spaceAfter: 0 })
+
+  const obsPageXml = boxedPage('OBSERVAÇÕES:', obsBody)
 
   const docXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
   <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
               xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
               xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing">
     <w:body>
-      ${imgParagraph(logoRid, 1400000, 520000)}
-      ${p('Secretaria de Estado de Proteção da Ordem Urbanística do Distrito Federal', false, 18, true)}
-      ${p('Unidade de Geoprocessamento e Monitoramento – UGMON', false, 18, true)}
-      ${p(`RELATÓRIO DE CARACTERIZAÇÃO DE ÁREA DE FISCALIZAÇÃO N.º UGM ${item.ugmNumber}/${item.ugmYear}`, true, 22, true)}
-      ${p(`Data: ${item.date}  |  Processo SEI: ${item.seiProcess}`, true, 18, true)}
-      ${p(`Endereço: ${item.address}`, true, 20)}
-      ${p('MAPA 1: SITUAÇÃO', true, 20)}
-      ${imgParagraph(sitRid, 5400000, 3300000)}
-      ${p(`Área de Monitoramento: ${item.metrics.areaHa > 0 ? item.metrics.areaHa.toFixed(2) + ' ha' : 'Ponto'} | Coordenadas: ${item.metrics.coordsText}`, false, 18)}
-      ${p('SITUAÇÃO FUNDIÁRIA:', true, 20)}
-      ${(fundList.length ? fundList : [{ findingText: 'Nenhuma interferência selecionada.' }]).map((i) => p(`• ${i.findingText}`, false, 18)).join('')}
-      ${p('SITUAÇÃO URBANÍSTICA:', true, 20)}
-      ${(urbList.length ? urbList : [{ findingText: 'Nenhuma interferência selecionada.' }]).map((i) => p(`• ${i.findingText}`, false, 18)).join('')}
-      ${p('SITUAÇÃO AMBIENTAL:', true, 20)}
-      ${(ambList.length ? ambList : [{ findingText: 'Nenhuma interferência selecionada.' }]).map((i) => p(`• ${i.findingText}`, false, 18)).join('')}
-      ${otherList.length ? p('OUTRAS INTERFERÊNCIAS:', true, 20) + otherList.map((i) => p(`• ${i.findingText}`, false, 18)).join('') : ''}
-      ${p('PERFIL DA OCUPAÇÃO (Google Earth Pro):', true, 20)}
-      <w:tbl>
-        <w:tblPr><w:tblBorders><w:top w:val="single" w:sz="4"/><w:left w:val="single" w:sz="4"/><w:bottom w:val="single" w:sz="4"/><w:right w:val="single" w:sz="4"/><w:insideH w:val="single" w:sz="4"/><w:insideV w:val="single" w:sz="4"/></w:tblBorders></w:tblPr>
-        <w:tr><w:tc>${p('Ano', true, 18, true)}</w:tc><w:tc>${p('Construções Novas', true, 18, true)}</w:tc><w:tc>${p('Construções Removidas', true, 18, true)}</w:tc><w:tc>${p('Total Existente', true, 18, true)}</w:tc></w:tr>
-        ${occRows}
-      </w:tbl>
+      ${page1Table}
       ${mapPagesXml}
       ${histPagesXml}
-      <w:p><w:r><w:br w:type="page"/></w:r></w:p>
-      ${p('EVOLUÇÃO DO NÚMERO DE EDIFICAÇÕES DETECTADAS POR ANO', true, 22, true)}
-      ${imgParagraph(chartRid, 5600000, 2700000)}
-      <w:p><w:r><w:br w:type="page"/></w:r></w:p>
-      ${p('OBSERVAÇÕES:', true, 22)}
-      ${p(item.introText, false, 20)}
-      ${p(item.conclusionText, false, 20)}
-      ${p(`Em ${item.date}`, false, 20, true)}
-      ${p(item.author, true, 20, true)}
-      ${p(item.role, false, 18, true)}
-      ${p(`Matrícula n.º ${item.reg}`, false, 18, true)}
-      <w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/></w:sectPr>
+      ${chartPageXml}
+      ${obsPageXml}
+      <w:sectPr>
+        <w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/>
+        <w:pgMar w:top="520" w:right="600" w:bottom="520" w:left="600" w:header="300" w:footer="300" w:gutter="0"/>
+      </w:sectPr>
     </w:body>
   </w:document>`
 
@@ -267,13 +357,13 @@ export async function buildDocxBlob(item: UgmQueueItem, logoUrl: string): Promis
   return zip.generateAsync({ type: 'blob' })
 }
 
-/**
- * Native jsPDF generator (zero html2canvas — avoids Tailwind v4 oklch() crash completely).
- */
-export async function exportReportPdf(item: UgmQueueItem, logoUrl: string) {
+// ============================================================================
+// 2. PDF (NATIVE jsPDF) — RETURNS BLOB FOR BOTH SINGLE EXPORT & BATCH ZIP
+// ============================================================================
+export async function buildPdfBlob(item: UgmQueueItem, logoUrl: string): Promise<Blob> {
   const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' })
-  const pageW = doc.internal.pageSize.getWidth() // 297mm
-  const pageH = doc.internal.pageSize.getHeight() // 210mm
+  const pageW = doc.internal.pageSize.getWidth()
+  const pageH = doc.internal.pageSize.getHeight()
   const m = 10
 
   const logoDataUrl = await fetchImageAsDataUrl(logoUrl)
@@ -286,12 +376,10 @@ export async function exportReportPdf(item: UgmQueueItem, logoUrl: string) {
     })
   }
 
-  // ===== PAGE 1: FICHA SÍNTESE =====
+  // PAGE 1
   doc.setDrawColor(15, 23, 42)
   doc.setLineWidth(0.35)
   doc.rect(m, m, pageW - 2 * m, pageH - 2 * m - 4)
-
-  // Header box
   doc.line(m, m + 25, pageW - m, m + 25)
   doc.line(pageW - m - 55, m, pageW - m - 55, m + 18)
   doc.line(m, m + 18, pageW - m, m + 18)
@@ -320,15 +408,11 @@ export async function exportReportPdf(item: UgmQueueItem, logoUrl: string) {
   doc.setFontSize(9)
   doc.text(item.date, pageW - m - 27.5, m + 7, { align: 'center' })
   doc.text(item.seiProcess, pageW - m - 27.5, m + 14, { align: 'center' })
-
-  doc.setFontSize(9)
   doc.text(`Endereço: ${item.address}`, m + 3, m + 22.8, { maxWidth: pageW - 2 * m - 6 })
 
-  // Split left (58%) / right (42%)
   const splitX = m + (pageW - 2 * m) * 0.58
   doc.line(splitX, m + 25, splitX, pageH - m - 4)
 
-  // Left: MAPA 1
   doc.setFont('helvetica', 'bold')
   doc.setFontSize(9.5)
   doc.text('MAPA 1: SITUAÇÃO', m + 3, m + 31)
@@ -339,10 +423,6 @@ export async function exportReportPdf(item: UgmQueueItem, logoUrl: string) {
     } catch {
       // ignore
     }
-  } else {
-    doc.setFont('helvetica', 'italic')
-    doc.setFontSize(9)
-    doc.text('Mapa 1 não capturado.', m + 50, m + 90)
   }
 
   doc.setFont('helvetica', 'normal')
@@ -354,7 +434,6 @@ export async function exportReportPdf(item: UgmQueueItem, logoUrl: string) {
   )
   doc.text(`Coordenadas: ${item.metrics.coordsText}`, m + 3, m + 165)
 
-  // Right: Interferences + Occupancy Table
   const rightW = pageW - m - splitX - 6
   let ry = m + 31
   const sections = [
@@ -382,7 +461,6 @@ export async function exportReportPdf(item: UgmQueueItem, logoUrl: string) {
     ry += 2
   }
 
-  // Mini occupancy table on Page 1
   if (item.occupancy.length > 0 && ry < pageH - 36) {
     doc.setFont('helvetica', 'bold')
     doc.setFontSize(8)
@@ -416,7 +494,6 @@ export async function exportReportPdf(item: UgmQueueItem, logoUrl: string) {
   }
   addFooter(1)
 
-  // ===== PAGES 2..N: INTERFERENCE MAPS =====
   let pageNum = 1
   const selectedAll = sortInterferencesOfficial(item.interferences.filter((i) => i.selected))
   for (let i = 0; i < selectedAll.length; i++) {
@@ -430,15 +507,9 @@ export async function exportReportPdf(item: UgmQueueItem, logoUrl: string) {
     doc.setFont('helvetica', 'bold')
     doc.setFontSize(9.5)
     doc.setTextColor(15, 23, 42)
-    const grp =
-      inf.group === 'fundiaria'
-        ? 'SITUAÇÃO FUNDIÁRIA'
-        : inf.group === 'urbanistica'
-        ? 'SITUAÇÃO URBANÍSTICA'
-        : inf.group === 'ambiental'
-        ? 'SITUAÇÃO AMBIENTAL'
-        : 'OUTRA CAMADA'
-    doc.text(`MAPA ${i + 2} - ${grp}: ${inf.findingText}`, m + 3, m + 7, { maxWidth: pageW - 2 * m - 6 })
+    doc.text(`MAPA ${i + 2} - ${groupHeaderLabel(inf.group)}: ${inf.findingText}`, m + 3, m + 7, {
+      maxWidth: pageW - 2 * m - 6,
+    })
 
     if (inf.mapImageDataUrl) {
       try {
@@ -453,7 +524,6 @@ export async function exportReportPdf(item: UgmQueueItem, logoUrl: string) {
     addFooter(pageNum)
   }
 
-  // ===== HISTORICAL GOOGLE EARTH PRO PRINTS =====
   for (let i = 0; i < item.histImages.length; i++) {
     const h = item.histImages[i]
     doc.addPage()
@@ -465,7 +535,7 @@ export async function exportReportPdf(item: UgmQueueItem, logoUrl: string) {
     doc.setFont('helvetica', 'bold')
     doc.setFontSize(10)
     doc.setTextColor(15, 23, 42)
-    doc.text(`IMAGEM DE SATÉLITE (Google Earth Pro) — ANO: ${h.year}`, m + 3, m + 7)
+    doc.text(`MAPA HISTÓRICO ${i + 1} — IMAGEM DE SATÉLITE (Google Earth Pro) ANO: ${h.year}`, m + 3, m + 7)
     try {
       const imgSrc = h.annotatedDataUrl || h.dataUrl
       const fmt = imgSrc.includes('image/png') ? 'PNG' : 'JPEG'
@@ -476,7 +546,6 @@ export async function exportReportPdf(item: UgmQueueItem, logoUrl: string) {
     addFooter(pageNum)
   }
 
-  // ===== OCCUPANCY CHART PAGE =====
   const chartUrl = renderOccupancyChartDataUrl(item)
   if (chartUrl) {
     doc.addPage()
@@ -487,7 +556,6 @@ export async function exportReportPdf(item: UgmQueueItem, logoUrl: string) {
     addFooter(pageNum)
   }
 
-  // ===== FINAL PAGE: OBSERVAÇÕES & ASSINATURA =====
   doc.addPage()
   pageNum++
   doc.setDrawColor(15, 23, 42)
@@ -505,13 +573,10 @@ export async function exportReportPdf(item: UgmQueueItem, logoUrl: string) {
   const introLines = doc.splitTextToSize(item.introText, pageW - 2 * m - 10)
   doc.text(introLines, m + 5, oy)
   oy += introLines.length * 4.8 + 6
-
   const concLines = doc.splitTextToSize(item.conclusionText, pageW - 2 * m - 10)
   doc.text(concLines, m + 5, oy)
 
-  // Signature
   const sy = pageH - 42
-  doc.setFont('helvetica', 'normal')
   doc.text(`Em ${item.date}`, pageW / 2, sy, { align: 'center' })
   doc.setFont('helvetica', 'bold')
   doc.text(item.author, pageW / 2, sy + 9, { align: 'center' })
@@ -520,98 +585,30 @@ export async function exportReportPdf(item: UgmQueueItem, logoUrl: string) {
   doc.text(`Matrícula n.º ${item.reg}`, pageW / 2, sy + 20, { align: 'center' })
   addFooter(pageNum)
 
-  doc.save(`UGM_${item.ugmNumber}_${item.ugmYear}.pdf`)
+  return doc.output('blob')
 }
 
-/**
- * Native HTML5 Canvas PNG export of Page 1 (zero html2canvas / oklch issues).
- */
-export async function exportReportPng(item: UgmQueueItem, logoUrl: string) {
-  const canvas = document.createElement('canvas')
-  canvas.width = 1920
-  canvas.height = 1358
-  const ctx = canvas.getContext('2d')
-  if (!ctx) return
+export async function exportReportPdf(item: UgmQueueItem, logoUrl: string) {
+  const blob = await buildPdfBlob(item, logoUrl)
+  downloadBlob(blob, `UGM_${item.ugmNumber}_${item.ugmYear}.pdf`)
+}
 
-  ctx.fillStyle = '#FFFFFF'
-  ctx.fillRect(0, 0, canvas.width, canvas.height)
-
-  const m = 48
-  const w = canvas.width - 2 * m
-  const h = canvas.height - 2 * m - 26
-
-  ctx.strokeStyle = '#0F172A'
-  ctx.lineWidth = 2.5
-  ctx.strokeRect(m, m, w, h)
-
-  // Header lines
-  const headerH = 160
-  ctx.beginPath()
-  ctx.moveTo(m, m + 112)
-  ctx.lineTo(m + w, m + 112)
-  ctx.moveTo(m, m + headerH)
-  ctx.lineTo(m + w, m + headerH)
-  ctx.moveTo(m + w - 340, m)
-  ctx.lineTo(m + w - 340, m + 112)
-  ctx.stroke()
-
-  const logoImg = await loadHtmlImage(logoUrl)
-  if (logoImg) {
-    ctx.drawImage(logoImg, m + 16, m + 16, 210, 80)
-  }
-
-  ctx.fillStyle = '#0F172A'
-  ctx.font = '20px Arial, sans-serif'
-  ctx.fillText('Secretaria de Estado de Proteção da Ordem Urbanística do Distrito Federal', m + 250, m + 36)
-  ctx.fillText('Unidade de Geoprocessamento e Monitoramento – UGMON', m + 250, m + 64)
-  ctx.font = 'bold 24px Arial, sans-serif'
-  ctx.fillText(
-    `RELATÓRIO DE CARACTERIZAÇÃO DE ÁREA DE FISCALIZAÇÃO N.º UGM ${item.ugmNumber}/${item.ugmYear}`,
-    m + 250,
-    m + 98
-  )
-
-  ctx.textAlign = 'center'
-  ctx.font = 'bold 21px Arial, sans-serif'
-  ctx.fillText(item.date, m + w - 170, m + 46)
-  ctx.fillText(item.seiProcess, m + w - 170, m + 88)
-
-  ctx.textAlign = 'left'
-  ctx.font = 'bold 21px Arial, sans-serif'
-  ctx.fillText(`Endereço: ${item.address}`, m + 18, m + 144)
-
-  const splitX = m + Math.round(w * 0.58)
-  ctx.beginPath()
-  ctx.moveTo(splitX, m + headerH)
-  ctx.lineTo(splitX, m + h)
-  ctx.stroke()
-
-  // Left: Map 1
-  ctx.font = 'bold 22px Arial, sans-serif'
-  ctx.fillText('MAPA 1: SITUAÇÃO', m + 18, m + headerH + 38)
-
-  const mapImg = await loadHtmlImage(item.situationMapDataUrl)
-  if (mapImg) {
-    ctx.drawImage(mapImg, m + 18, m + headerH + 54, splitX - m - 36, 760)
-  } else {
-    ctx.fillStyle = '#F1F5F9'
-    ctx.fillRect(m + 18, m + headerH + 54, splitX - m - 36, 760)
-  }
-
-  ctx.fillStyle = '#0F172A'
-  ctx.font = '20px Arial, sans-serif'
-  ctx.fillText(
-    `Área de Monitoramento: ${item.metrics.areaHa > 0 ? item.metrics.areaHa.toFixed(2).replace('.', ',') + ' ha' : 'Ponto'}`,
-    m + 18,
-    m + headerH + 860
-  )
-  ctx.fillText(`Coordenadas: ${item.metrics.coordsText}`, m + 18, m + headerH + 896)
-
-  // Right column wrapped text helper
-  const drawWrapped = (text: string, x: number, y: number, maxW: number, lineH: number) => {
-    const words = text.split(' ')
+// ============================================================================
+// 3. PNG — RENDERS ALL PAGES (PAGE 1 + ALL MAPS + HISTORICAL + CHART + OBS)
+// ============================================================================
+function drawWrappedCanvasText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  x: number,
+  y: number,
+  maxW: number,
+  lineH: number
+): number {
+  const paragraphs = text.split('\n')
+  let cy = y
+  for (const para of paragraphs) {
+    const words = para.split(' ')
     let line = ''
-    let cy = y
     for (const word of words) {
       const test = line ? `${line} ${word}` : word
       if (ctx.measureText(test).width > maxW && line) {
@@ -626,46 +623,310 @@ export async function exportReportPng(item: UgmQueueItem, logoUrl: string) {
       ctx.fillText(line, x, cy)
       cy += lineH
     }
-    return cy
   }
-
-  const rightW = m + w - splitX - 36
-  let ry = m + headerH + 38
-  const sections = [
-    { title: 'SITUAÇÃO FUNDIÁRIA:', list: item.interferences.filter((i) => i.group === 'fundiaria' && i.selected) },
-    { title: 'SITUAÇÃO URBANÍSTICA:', list: item.interferences.filter((i) => i.group === 'urbanistica' && i.selected) },
-    { title: 'SITUAÇÃO AMBIENTAL:', list: item.interferences.filter((i) => i.group === 'ambiental' && i.selected) },
-  ]
-  for (const sec of sections) {
-    ctx.fillStyle = '#0F3D5E'
-    ctx.font = 'bold 20px Arial, sans-serif'
-    ctx.fillText(sec.title, splitX + 18, ry)
-    ry += 28
-    ctx.fillStyle = '#0F172A'
-    ctx.font = '18px Arial, sans-serif'
-    const lines = sec.list.length ? sec.list.map((i) => `• ${i.findingText}`) : ['• Sem interferência selecionada.']
-    for (const l of lines) {
-      ry = drawWrapped(l, splitX + 18, ry, rightW, 24) + 6
-    }
-    ry += 14
-  }
-
-  ctx.textAlign = 'center'
-  ctx.fillStyle = '#475569'
-  ctx.font = '18px Arial, sans-serif'
-  ctx.fillText(`Relatório UGM nº ${item.ugmNumber}/${item.ugmYear} – Pág. 1`, canvas.width / 2, canvas.height - 20)
-
-  canvas.toBlob((blob) => {
-    if (blob) downloadBlob(blob, `UGM_${item.ugmNumber}_${item.ugmYear}_Pag1.png`)
-  }, 'image/png')
+  return cy
 }
 
-export async function exportBatchDocxZip(items: UgmQueueItem[], logoUrl: string) {
+export async function buildAllReportPngPages(
+  item: UgmQueueItem,
+  logoUrl: string
+): Promise<Array<{ filename: string; blob: Blob }>> {
+  const pages: Array<{ filename: string; blob: Blob }> = []
+  const W = 1920
+  const H = 1358
+  const m = 48
+  const w = W - 2 * m
+  const h = H - 2 * m - 26
+
+  const makePageCanvas = () => {
+    const c = document.createElement('canvas')
+    c.width = W
+    c.height = H
+    const ctx = c.getContext('2d')!
+    ctx.fillStyle = '#FFFFFF'
+    ctx.fillRect(0, 0, W, H)
+    ctx.strokeStyle = '#0F172A'
+    ctx.lineWidth = 2.5
+    ctx.strokeRect(m, m, w, h)
+    return { c, ctx }
+  }
+
+  const drawFooter = (ctx: CanvasRenderingContext2D, pageNum: number) => {
+    ctx.textAlign = 'center'
+    ctx.fillStyle = '#475569'
+    ctx.font = '18px Arial, sans-serif'
+    ctx.fillText(`Relatório UGM nº ${item.ugmNumber}/${item.ugmYear} – Pág. ${pageNum}`, W / 2, H - 20)
+    ctx.textAlign = 'left'
+  }
+
+  // ===== PAGE 1: FICHA SÍNTESE =====
+  {
+    const { c, ctx } = makePageCanvas()
+    const headerH = 160
+    ctx.beginPath()
+    ctx.moveTo(m, m + 112)
+    ctx.lineTo(m + w, m + 112)
+    ctx.moveTo(m, m + headerH)
+    ctx.lineTo(m + w, m + headerH)
+    ctx.moveTo(m + w - 340, m)
+    ctx.lineTo(m + w - 340, m + 112)
+    ctx.stroke()
+
+    const logoImg = await loadHtmlImage(logoUrl)
+    if (logoImg) ctx.drawImage(logoImg, m + 16, m + 16, 210, 80)
+
+    ctx.fillStyle = '#0F172A'
+    ctx.font = '20px Arial, sans-serif'
+    ctx.fillText('Secretaria de Estado de Proteção da Ordem Urbanística do Distrito Federal', m + 250, m + 36)
+    ctx.fillText('Unidade de Geoprocessamento e Monitoramento – UGMON', m + 250, m + 64)
+    ctx.font = 'bold 24px Arial, sans-serif'
+    ctx.fillText(
+      `RELATÓRIO DE CARACTERIZAÇÃO DE ÁREA DE FISCALIZAÇÃO N.º UGM ${item.ugmNumber}/${item.ugmYear}`,
+      m + 250,
+      m + 98
+    )
+
+    ctx.textAlign = 'center'
+    ctx.font = 'bold 21px Arial, sans-serif'
+    ctx.fillText(item.date, m + w - 170, m + 46)
+    ctx.fillText(item.seiProcess, m + w - 170, m + 88)
+
+    ctx.textAlign = 'left'
+    ctx.font = 'bold 21px Arial, sans-serif'
+    ctx.fillText(`Endereço: ${item.address}`, m + 18, m + 144)
+
+    const splitX = m + Math.round(w * 0.58)
+    ctx.beginPath()
+    ctx.moveTo(splitX, m + headerH)
+    ctx.lineTo(splitX, m + h)
+    ctx.stroke()
+
+    ctx.font = 'bold 22px Arial, sans-serif'
+    ctx.fillText('MAPA 1: SITUAÇÃO', m + 18, m + headerH + 38)
+
+    const mapImg = await loadHtmlImage(item.situationMapDataUrl)
+    if (mapImg) ctx.drawImage(mapImg, m + 18, m + headerH + 54, splitX - m - 36, 760)
+
+    ctx.fillStyle = '#0F172A'
+    ctx.font = '20px Arial, sans-serif'
+    ctx.fillText(
+      `Área de Monitoramento: ${item.metrics.areaHa > 0 ? item.metrics.areaHa.toFixed(2).replace('.', ',') + ' ha' : 'Ponto'}`,
+      m + 18,
+      m + headerH + 860
+    )
+    ctx.fillText(`Coordenadas: ${item.metrics.coordsText}`, m + 18, m + headerH + 896)
+
+    const rightW = m + w - splitX - 36
+    let ry = m + headerH + 38
+    const sections = [
+      { title: 'SITUAÇÃO FUNDIÁRIA:', list: item.interferences.filter((i) => i.group === 'fundiaria' && i.selected) },
+      { title: 'SITUAÇÃO URBANÍSTICA:', list: item.interferences.filter((i) => i.group === 'urbanistica' && i.selected) },
+      { title: 'SITUAÇÃO AMBIENTAL:', list: item.interferences.filter((i) => i.group === 'ambiental' && i.selected) },
+    ]
+    for (const sec of sections) {
+      ctx.fillStyle = '#0F3D5E'
+      ctx.font = 'bold 20px Arial, sans-serif'
+      ctx.fillText(sec.title, splitX + 18, ry)
+      ry += 28
+      ctx.fillStyle = '#0F172A'
+      ctx.font = '18px Arial, sans-serif'
+      const lines = sec.list.length ? sec.list.map((i) => `• ${i.findingText}`) : ['• Sem interferência selecionada.']
+      for (const l of lines) {
+        if (ry > m + h - 250) break
+        ry = drawWrappedCanvasText(ctx, l, splitX + 18, ry, rightW, 24) + 4
+      }
+      ry += 12
+    }
+
+    // Mini Occupancy Table on Page 1 PNG
+    if (item.occupancy.length > 0 && ry < m + h - 130) {
+      ctx.fillStyle = '#0F3D5E'
+      ctx.font = 'bold 19px Arial, sans-serif'
+      ctx.fillText('PERFIL DA OCUPAÇÃO (Google Earth Pro):', splitX + 18, ry)
+      ry += 14
+      const colW = rightW / 4
+      ctx.fillStyle = '#00897B'
+      ctx.fillRect(splitX + 18, ry, rightW, 30)
+      ctx.fillStyle = '#FFFFFF'
+      ctx.font = 'bold 16px Arial, sans-serif'
+      ctx.textAlign = 'center'
+      ;['Ano', 'Novas', 'Remov.', 'Total'].forEach((hdr, i) => {
+        ctx.fillText(hdr, splitX + 18 + colW * i + colW / 2, ry + 21)
+      })
+      ry += 30
+      ctx.font = '16px Arial, sans-serif'
+      for (const row of item.occupancy.slice(0, 6)) {
+        if (ry + 28 > m + h - 10) break
+        ctx.strokeStyle = '#94A3B8'
+        ctx.lineWidth = 1
+        ctx.strokeRect(splitX + 18, ry, rightW, 26)
+        ctx.fillStyle = '#0F172A'
+        ;[row.year, row.added, row.removed, row.total].forEach((val, i) => {
+          ctx.fillText(String(val), splitX + 18 + colW * i + colW / 2, ry + 19)
+        })
+        ry += 26
+      }
+      ctx.textAlign = 'left'
+    }
+
+    drawFooter(ctx, 1)
+    pages.push({
+      filename: `Pag01_Situacao.png`,
+      blob: await canvasToPngBlob(c),
+    })
+  }
+
+  let pageNum = 1
+  const pad2 = (n: number) => String(n).padStart(2, '0')
+
+  // ===== INTERFERENCE MAP PAGES =====
+  const selectedAll = sortInterferencesOfficial(item.interferences.filter((i) => i.selected))
+  for (let i = 0; i < selectedAll.length; i++) {
+    const inf = selectedAll[i]
+    pageNum++
+    const { c, ctx } = makePageCanvas()
+    ctx.fillStyle = '#BDD7EE'
+    ctx.fillRect(m, m, w, 64)
+    ctx.strokeRect(m, m, w, 64)
+    ctx.fillStyle = '#0F172A'
+    ctx.font = 'bold 23px Arial, sans-serif'
+    ctx.fillText(`MAPA ${i + 2} - ${groupHeaderLabel(inf.group)}: ${inf.findingText}`.slice(0, 120), m + 18, m + 41)
+
+    const img = await loadHtmlImage(inf.mapImageDataUrl)
+    if (img) ctx.drawImage(img, m + 28, m + 82, w - 56, h - 144)
+
+    ctx.textAlign = 'center'
+    ctx.font = '19px Arial, sans-serif'
+    ctx.fillText(`Fonte: ${inf.source}. Acessado em ${item.date}`, W / 2, m + h - 22)
+    drawFooter(ctx, pageNum)
+    pages.push({
+      filename: `Pag${pad2(pageNum)}_Mapa${i + 2}_${inf.group}.png`,
+      blob: await canvasToPngBlob(c),
+    })
+  }
+
+  // ===== HISTORICAL GOOGLE EARTH PRO PAGES =====
+  for (let i = 0; i < item.histImages.length; i++) {
+    const hi = item.histImages[i]
+    pageNum++
+    const { c, ctx } = makePageCanvas()
+    ctx.fillStyle = '#BDD7EE'
+    ctx.fillRect(m, m, w, 64)
+    ctx.strokeRect(m, m, w, 64)
+    ctx.fillStyle = '#0F172A'
+    ctx.font = 'bold 23px Arial, sans-serif'
+    ctx.fillText(`MAPA HISTÓRICO ${i + 1} — IMAGEM DE SATÉLITE (Google Earth Pro) ANO: ${hi.year}`, m + 18, m + 41)
+
+    const img = await loadHtmlImage(hi.annotatedDataUrl || hi.dataUrl)
+    if (img) {
+      const maxW = w - 80
+      const maxH = h - 110
+      const ratio = Math.min(maxW / img.width, maxH / img.height)
+      const dw = img.width * ratio
+      const dh = img.height * ratio
+      ctx.drawImage(img, (W - dw) / 2, m + 82 + (maxH - dh) / 2, dw, dh)
+    }
+    drawFooter(ctx, pageNum)
+    pages.push({
+      filename: `Pag${pad2(pageNum)}_Historico_${hi.year}.png`,
+      blob: await canvasToPngBlob(c),
+    })
+  }
+
+  // ===== OCCUPANCY CHART PAGE =====
+  const chartUrl = renderOccupancyChartDataUrl(item)
+  if (chartUrl) {
+    pageNum++
+    const { c, ctx } = makePageCanvas()
+    ctx.fillStyle = '#BDD7EE'
+    ctx.fillRect(m, m, w, 64)
+    ctx.strokeRect(m, m, w, 64)
+    ctx.fillStyle = '#0F172A'
+    ctx.font = 'bold 23px Arial, sans-serif'
+    ctx.fillText('EVOLUÇÃO DO NÚMERO DE EDIFICAÇÕES DETECTADAS POR ANO', m + 18, m + 41)
+    const chartImg = await loadHtmlImage(chartUrl)
+    if (chartImg) ctx.drawImage(chartImg, m + 140, m + 140, w - 280, h - 240)
+    drawFooter(ctx, pageNum)
+    pages.push({
+      filename: `Pag${pad2(pageNum)}_Grafico_Ocupacao.png`,
+      blob: await canvasToPngBlob(c),
+    })
+  }
+
+  // ===== FINAL OBSERVATIONS & SIGNATURE PAGE =====
+  {
+    pageNum++
+    const { c, ctx } = makePageCanvas()
+    ctx.fillStyle = '#BDD7EE'
+    ctx.fillRect(m, m, w, 64)
+    ctx.strokeRect(m, m, w, 64)
+    ctx.fillStyle = '#0F172A'
+    ctx.font = 'bold 24px Arial, sans-serif'
+    ctx.fillText('OBSERVAÇÕES:', m + 18, m + 42)
+
+    ctx.font = '22px Arial, sans-serif'
+    let oy = m + 120
+    oy = drawWrappedCanvasText(ctx, item.introText, m + 36, oy, w - 72, 34) + 28
+    drawWrappedCanvasText(ctx, item.conclusionText, m + 36, oy, w - 72, 34)
+
+    ctx.textAlign = 'center'
+    const sy = m + h - 210
+    ctx.font = '22px Arial, sans-serif'
+    ctx.fillText(`Em ${item.date}`, W / 2, sy)
+    ctx.font = 'bold 24px Arial, sans-serif'
+    ctx.fillText(item.author, W / 2, sy + 56)
+    ctx.font = '21px Arial, sans-serif'
+    ctx.fillText(item.role, W / 2, sy + 92)
+    ctx.fillText(`Matrícula n.º ${item.reg}`, W / 2, sy + 126)
+
+    drawFooter(ctx, pageNum)
+    pages.push({
+      filename: `Pag${pad2(pageNum)}_Observacoes.png`,
+      blob: await canvasToPngBlob(c),
+    })
+  }
+
+  return pages
+}
+
+export async function exportReportPng(item: UgmQueueItem, logoUrl: string) {
+  const pages = await buildAllReportPngPages(item, logoUrl)
+  if (pages.length === 1) {
+    downloadBlob(pages[0].blob, `UGM_${item.ugmNumber}_${item.ugmYear}_Pag01.png`)
+    return
+  }
+  const pngZip = new JSZip()
+  pages.forEach((p) => pngZip.file(p.filename, p.blob))
+  const out = await pngZip.generateAsync({ type: 'blob' })
+  downloadBlob(out, `UGM_${item.ugmNumber}_${item.ugmYear}_Todas_Paginas_PNG.zip`)
+}
+
+// ============================================================================
+// 4. LOTE ZIP — INCLUDES DOCX + PDF + ALL PNG PAGES FOR EVERY ITEM IN QUEUE
+// ============================================================================
+export async function exportBatchDocxZip(
+  items: UgmQueueItem[],
+  logoUrl: string,
+  onProgress?: (msg: string) => void
+) {
   const batchZip = new JSZip()
-  for (const item of items) {
-    const blob = await buildDocxBlob(item, logoUrl)
-    batchZip.file(`UGM_${item.ugmNumber}_${item.ugmYear}.docx`, blob)
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]
+    const folder = `UGM_${item.ugmNumber}_${item.ugmYear}`
+    onProgress?.(`Empacotando ${folder} (${i + 1}/${items.length}): Word, PDF e PNGs...`)
+
+    const [docxBlob, pdfBlob, pngPages] = await Promise.all([
+      buildDocxBlob(item, logoUrl),
+      buildPdfBlob(item, logoUrl),
+      buildAllReportPngPages(item, logoUrl),
+    ])
+
+    batchZip.file(`${folder}/${folder}.docx`, docxBlob)
+    batchZip.file(`${folder}/${folder}.pdf`, pdfBlob)
+    pngPages.forEach((pg) => {
+      batchZip.file(`${folder}/PNG/${pg.filename}`, pg.blob)
+    })
   }
   const out = await batchZip.generateAsync({ type: 'blob' })
-  downloadBlob(out, `Lote_UGM_DF_Legal_${new Date().toISOString().slice(0, 10)}.zip`)
+  downloadBlob(out, `Lote_Completo_UGM_DF_Legal_${new Date().toISOString().slice(0, 10)}.zip`)
 }
