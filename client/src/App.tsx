@@ -2,6 +2,7 @@ import type React from 'react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Archive,
+  BookOpen,
   Camera,
   CheckCircle2,
   Crosshair,
@@ -93,6 +94,7 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<TabKey>('input')
   const [showPortalModal, setShowPortalModal] = useState(false)
   const [showHelpModal, setShowHelpModal] = useState(false)
+  const [showMethodModal, setShowMethodModal] = useState(false)
 
   // Batch metadata defaults
   const [batchStartNum, setBatchStartNum] = useState('167')
@@ -597,11 +599,20 @@ export default function App() {
             <Settings2 className="w-3.5 h-3.5 opacity-80" />
           </button>
           <button
-            onClick={() => setShowHelpModal(true)}
+            onClick={() => setShowMethodModal(true)}
             className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded text-xs font-medium bg-white/10 hover:bg-white/20 transition"
+            title="Metodologia técnica e referências bibliográficas"
+          >
+            <BookOpen className="w-3.5 h-3.5" />
+            <span>Metodologia</span>
+          </button>
+          <button
+            onClick={() => setShowHelpModal(true)}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded text-xs font-medium bg-[#0079C1] hover:bg-[#0066a3] transition"
+            title="Tutorial passo a passo completo"
           >
             <HelpCircle className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Guia</span>
+            <span>Tutorial</span>
           </button>
         </div>
       </header>
@@ -1972,24 +1983,154 @@ export default function App() {
         </div>
       )}
 
-      {/* MODAL: HELP */}
-      {showHelpModal && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white rounded-xl border border-slate-200 max-w-lg w-full p-5 shadow-2xl space-y-3 text-xs">
-            <div className="flex items-center justify-between border-b border-slate-200 pb-2">
-              <h3 className="text-sm font-bold text-[#0F3D5E]">Guia Rápido — UGM Automático</h3>
-              <button onClick={() => setShowHelpModal(false)}>
-                <X className="w-4 h-4 text-slate-500" />
+      {/* MODAL: METODOLOGIA TÉCNICA E REFERÊNCIAS */}
+      {showMethodModal && (
+        <div
+          onClick={() => setShowMethodModal(false)}
+          className="fixed inset-0 z-50 bg-slate-900/65 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-xl border border-slate-200 max-w-3xl w-full max-h-[88vh] flex flex-col shadow-2xl overflow-hidden text-xs"
+          >
+            <div className="bg-[#0F3D5E] text-white px-5 py-3 flex items-center justify-between shrink-0">
+              <div className="flex items-center gap-2 font-bold text-sm">
+                <BookOpen className="w-4 h-4 text-sky-300" />
+                <span>Metodologia Técnica — Análise de Interferências & Detecção de Edificações</span>
+              </div>
+              <button onClick={() => setShowMethodModal(false)} className="hover:text-amber-300">
+                <X className="w-4 h-4" />
               </button>
             </div>
-            <ol className="list-decimal pl-4 space-y-1.5 text-slate-700">
-              <li>Ao abrir, faça login com sua conta ArcGIS Enterprise da DF Legal para carregar o WebMap oficial.</li>
-              <li>Na <strong>Aba 1</strong>, desenhe no mapa, importe arquivos KML/KMZ/GeoJSON/SHP ou cole coordenadas, configure o número inicial do UGM e clique em <strong>Rodar Análise em Lote</strong>.</li>
-              <li>Na <strong>Aba 2</strong>, desmarque as camadas irrelevantes e clique em <strong>Capturar Item</strong> ou <strong>Capturar Lote</strong> para gerar todos os mapas automaticamente com a simbologia oficial.</li>
-              <li>Na <strong>Aba 3</strong>, anexe os prints anuais do Google Earth Pro e preencha a tabela de edificações.</li>
-              <li>Na <strong>Aba 4</strong>, revise apenas os textos editáveis e baixe em Word (.docx), PDF, PNG ou Lote ZIP.</li>
-            </ol>
-            <div className="flex justify-end">
+
+            <div className="p-5 overflow-y-auto space-y-4 text-slate-700 leading-relaxed">
+              <section className="space-y-1.5">
+                <h4 className="text-xs font-bold uppercase tracking-wider text-[#0F3D5E] border-b border-slate-200 pb-1">
+                  1. Análise Espacial de Interferências e Plotagem Automática (ArcGIS Enterprise)
+                </h4>
+                <p>
+                  A aplicação conecta-se via <strong>OAuth 2.0 (Authorization Code)</strong> ao Portal institucional da DF Legal
+                  (<code>monitora.dflegal.df.gov.br/portal</code>) utilizando o <strong>ArcGIS Maps SDK for JavaScript 4.33</strong> (<code>@arcgis/core</code>) e carrega nativamente o WebMap operacional de referência.
+                </p>
+                <ul className="list-disc pl-5 space-y-1">
+                  <li><strong>Descoberta recursiva de camadas:</strong> todas as <code>FeatureLayer</code> dentro dos grupos do WebMap são indexadas e classificadas automaticamente na ordem oficial da UGMON: <strong>1º Situação Fundiária → 2º Situação Urbanística → 3º Situação Ambiental → 4º Outras</strong>.</li>
+                  <li><strong>Cruzamento espacial (Overlay):</strong> para cada polígono ou ponto na fila (desenho via <code>SketchViewModel</code>, KML/KMZ, GeoJSON, Shapefile <code>.zip</code> ou coordenadas WGS84 / UTM 23S SIRGAS 2000), executa-se consulta topológica <code>intersects</code> retornando os atributos oficiais da feição.</li>
+                  <li><strong>Extração de simbologia e captura isolada:</strong> para cada camada marcada na triagem, o motor lê a cor e a classe reais do <code>Renderer</code> do ArcGIS (<code>SimpleRenderer</code>, <code>UniqueValueRenderer</code> ou <code>ClassBreaksRenderer</code>), oculta as demais camadas, aguarda o término da renderização WebGL (<code>!layerView.updating &amp;&amp; !view.updating</code>), captura a tela em alta resolução (<code>view.takeScreenshot</code>) e compõe o cartão de legenda/atributos no canto superior direito.</li>
+                  <li><strong>Geração dos documentos:</strong> o relatório espelha integralmente o modelo institucional UGM em <strong>Word (.docx OOXML nativo)</strong>, <strong>PDF (jsPDF nativo)</strong>, <strong>PNG multi-página</strong> e <strong>Lote Completo (.zip)</strong>.</li>
+                </ul>
+              </section>
+
+              <section className="space-y-1.5">
+                <h4 className="text-xs font-bold uppercase tracking-wider text-[#0F3D5E] border-b border-slate-200 pb-1">
+                  2. Metodologia de Detecção Automática de Edificações (Visão Computacional Client-Side)
+                </h4>
+                <p>
+                  Para rodar 100% no navegador (GitHub Pages estático) sem servidor GPU externo, a detecção de construções em prints históricos do Google Earth Pro utiliza um <strong>pipeline determinístico espectral-morfológico</strong> calibrado para coberturas urbanas do Distrito Federal/Cerrado (telha cerâmica, fibrocimento, metálica/branca e caixas d&apos;água):
+                </p>
+                <ol className="list-decimal pl-5 space-y-1">
+                  <li><strong>Normalização Radiométrica Adaptativa (Percentil 2%–98% por canal RGB):</strong> equaliza contraste e balanço de branco entre datas distintas, compensando neblina atmosférica ou dominância azulada entre imagens de anos diferentes.</li>
+                  <li><strong>Supressão de Vegetação e Discriminação Espectral:</strong> aplica o <em>Excess Green Index</em> (<code>ExG = 2G − R − B</code>) e limiares no espaço de cor <strong>HSV</strong> para eliminar vegetação/sombras e pontuar assinaturas de telhados.</li>
+                  <li><strong>Gradiente de Borda (Operador de Sobel 3×3):</strong> mede o contraste estrutural local para diferenciar edificações (bordas e sombras nítidas) de solo exposto ou estradas lisas.</li>
+                  <li><strong>Filtragem Morfológica (Abertura 3×3) e Componentes Conectados (BFS 4-conectado):</strong> remove ruídos isolados, agrupa pixels contíguos e filtra objetos por <strong>área mínima (px²)</strong>, razão de aspecto (<code>≤ 4,2</code>) e taxa de preenchimento retangular (<code>≥ 0,28</code>), gerando um <strong>índice de confiança (0,38–0,98)</strong>.</li>
+                  <li><strong>Calibração Prévia &amp; Matching Temporal:</strong> o analisador prévio avalia a estabilidade interanual (coeficiente de variação) para sugerir o intervalo ótimo de confiança e tamanho de pixel. Por fim, centroides normalizados são pareados entre anos consecutivos para calcular automaticamente <strong>Adições (Novas)</strong>, <strong>Remoções</strong> e <strong>Total Existente</strong>.</li>
+                </ol>
+                <p className="bg-amber-50 border border-amber-200 rounded p-2 text-[11px] text-amber-900">
+                  <strong>Limitação Cartográfica:</strong> as detecções automáticas e os prints do Google Earth Pro constituem aproximações indicativas sem precisão cartográfica (não atendem ao PEC-A), devendo ser validadas pelo analista na lupa de inspeção e, quando necessário, complementadas por vistoria em campo.
+                </p>
+              </section>
+
+              <section className="space-y-1.5">
+                <h4 className="text-xs font-bold uppercase tracking-wider text-[#0F3D5E] border-b border-slate-200 pb-1">
+                  3. Referências Bibliográficas e Normativas
+                </h4>
+                <ul className="list-disc pl-5 space-y-1 text-[11px]">
+                  <li><strong>Woebbecke, D. M., Meyer, G. E., Von Bargen, K., &amp; Mortensen, D. A. (1995).</strong> <em>Color indices for weed identification under various soil, residue, and lighting conditions.</em> Transactions of the ASAE, 38(1), 259–269. (Fundamentação do índice ExG).</li>
+                  <li><strong>Sobel, I., &amp; Feldman, G. (1968).</strong> <em>A 3×3 Isotropic Gradient Operator for Image Processing.</em> Stanford Artificial Intelligence Project (SAIL).</li>
+                  <li><strong>Gonzalez, R. C., &amp; Woods, R. E. (2018).</strong> <em>Digital Image Processing</em> (4th ed.). Pearson. (Normalização radiométrica por percentis, abertura morfológica e rotulagem de componentes conectados).</li>
+                  <li><strong>Esri (2025).</strong> <em>ArcGIS Maps SDK for JavaScript 4.33 — FeatureLayer Query, Renderer &amp; MapView.takeScreenshot API.</em></li>
+                  <li><strong>Distrito Federal (2026).</strong> <em>Plano Diretor de Ordenamento Territorial (PDOT — LC nº 1.065/2026), IDE/DF Geoportal (SEDUH), SISDIA (SEMA/IBRAM) e Terrageo Lite (Terracap).</em></li>
+                </ul>
+              </section>
+            </div>
+
+            <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex justify-end shrink-0">
+              <button
+                onClick={() => setShowMethodModal(false)}
+                className="px-4 py-1.5 rounded bg-[#0F3D5E] text-white font-semibold"
+              >
+                Fechar Metodologia
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: TUTORIAL PASSO A PASSO COMPLETO */}
+      {showHelpModal && (
+        <div
+          onClick={() => setShowHelpModal(false)}
+          className="fixed inset-0 z-50 bg-slate-900/65 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-xl border border-slate-200 max-w-3xl w-full max-h-[88vh] flex flex-col shadow-2xl overflow-hidden text-xs"
+          >
+            <div className="bg-[#0079C1] text-white px-5 py-3 flex items-center justify-between shrink-0">
+              <div className="flex items-center gap-2 font-bold text-sm">
+                <HelpCircle className="w-4 h-4" />
+                <span>Tutorial Passo a Passo — Da Análise de Interferência ao Relatório UGM Automático</span>
+              </div>
+              <button onClick={() => setShowHelpModal(false)} className="hover:text-amber-300">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-4 text-slate-700 leading-relaxed">
+              <ol className="list-decimal pl-5 space-y-2.5">
+                <li>
+                  <strong>Acesso ao WebMap Oficial da DF Legal:</strong> ao abrir o aplicativo, autentique-se com sua conta do Portal ArcGIS Enterprise (<code>monitora.dflegal.df.gov.br</code>). O selo verde no topo direito confirma quantas camadas operacionais foram carregadas (ex.: 64 camadas).
+                </li>
+                <li>
+                  <strong>Aba 1 — Entrada &amp; Lote:</strong> insira uma ou várias áreas/pontos de fiscalização de três formas: desenhando direto no mapa (<em>Polígono, Retângulo ou Ponto</em>), arrastando um ou múltiplos arquivos (<strong>KML, KMZ, GeoJSON ou Shapefile .zip</strong>) ou colando coordenadas (WGS84 ou UTM 23S SIRGAS 2000). Preencha o <strong>N.º UGM Inicial, Ano, Data, Processo SEI, Endereço e Responsável</strong> — os dados sincronizam automaticamente com toda a fila em ordem sequencial. Clique em <strong>Rodar Análise em Lote</strong>.
+                </li>
+                <li>
+                  <strong>Aba 2 — Triagem de Interferências &amp; Captura:</strong> o sistema agrupa todas as sobreposições encontradas na ordem oficial (<strong>Fundiária → Urbanística → Ambiental</strong>). Desmarque as camadas que não interessam ao caso (use <em>Aplicar ao Lote</em> se quiser o mesmo filtro para vários relatórios) e clique em <strong>Capturar Item</strong> (ou <strong>Capturar Lote</strong>). O app isola cada camada automaticamente no WebMap, captura o mapa oficial com o cartão de legenda/atributos e avança para o relatório.
+                </li>
+                <li>
+                  <strong>Aba 3 — Ocupação Histórica &amp; Detecção Automática de Construções:</strong>
+                  <ul className="list-disc pl-5 mt-1 space-y-1">
+                    <li>Arraste ou selecione os prints anuais do <strong>Google Earth Pro</strong> e ajuste o ano de cada miniatura caso necessário.</li>
+                    <li>Clique em <strong>Analisar Intervalo Ideal</strong>: o algoritmo faz uma varredura prévia com normalização anti-neblina (2%–98% RGB) e exibe as prévias de <strong>Confiança Mínima</strong> (<code>0,46–0,74</code>) e de <strong>Tamanho Mínimo de Pixel</strong> (<code>12–60 px²</code>), destacando em verde o ponto ótimo de estabilidade entre anos.</li>
+                    <li>Clique em <strong>Detectar &amp; Quantificar</strong> (ou em qualquer corte sugerido) para gerar as imagens anotadas com <strong>Total, +Novas e -Removidas</strong> e preencher a tabela automaticamente.</li>
+                    <li>Clique em qualquer miniatura para abrir a <strong>Janela Auxiliar Ampliada</strong> com zoom de <code>100% a 300%</code> e conferir as detecções; se desejar, ajuste manualmente qualquer valor na tabela e clique em <strong>Aplicar no Relatório</strong>.</li>
+                  </ul>
+                </li>
+                <li>
+                  <strong>Aba 4 — Revisão de Textos e Exportação:</strong> as camadas e os mapas vêm travados automaticamente na ordem oficial. Clique nos textos sublinhados (cabeçalho, introdução, observações finais e assinatura) se quiser personalizar alguma frase. O quadro <strong>OBSERVAÇÕES</strong> já inclui o resumo tabular das situações, a tabela de edificações e o gráfico de 3 séries (<em>Total, Adições e Remoções</em>).
+                </li>
+                <li>
+                  <strong>Baixar os Arquivos Finais:</strong> escolha <strong>Word (.docx)</strong> (no mesmo layout de quadro do PDF e 100% editável), <strong>PDF</strong>, <strong>PNGs (Todas)</strong> (ZIP com todas as pranchas em alta resolução) ou <strong>Lote Completo ZIP</strong> (gera uma pasta por relatório contendo Word + PDF + todos os PNGs).
+                </li>
+              </ol>
+
+              <div className="bg-sky-50 border border-sky-200 rounded-lg p-3 space-y-1 text-[11px]">
+                <div className="font-bold text-[#0F3D5E]">Resumo do Algoritmo de Detecção (Referência Rápida):</div>
+                <p>
+                  Motor client-side baseado em <strong>Normalização Radiométrica (2%–98%)</strong> + <strong>Índice ExG</strong> (Woebbecke et al., 1995) + <strong>HSV</strong> + <strong>Gradiente de Sobel</strong> (Sobel &amp; Feldman, 1968) + <strong>Abertura Morfológica e Componentes Conectados</strong> (Gonzalez &amp; Woods, 2018) + <strong>Matching Temporal por Centroides</strong>. Para detalhes completos e referências bibliográficas, consulte o botão <strong>Metodologia</strong> no topo.
+                </p>
+              </div>
+            </div>
+
+            <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-between shrink-0">
+              <button
+                onClick={() => {
+                  setShowHelpModal(false)
+                  setShowMethodModal(true)
+                }}
+                className="text-xs font-semibold text-[#0079C1] hover:underline"
+              >
+                Abrir Metodologia &amp; Referências →
+              </button>
               <button
                 onClick={() => setShowHelpModal(false)}
                 className="px-4 py-1.5 rounded bg-[#0F3D5E] text-white font-semibold"
