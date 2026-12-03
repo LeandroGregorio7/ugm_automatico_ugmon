@@ -510,50 +510,74 @@ function summarizeAttributes(
 
 export async function runSpatialInterference(
   runtime: UgmMapRuntime,
-  feature: SimpleGeoJSONFeature
+  feature: SimpleGeoJSONFeature,
+  onLog?: (msg: string) => void
 ): Promise<InterferenceResult[]> {
   const geom = geojsonToArcGISGeometry(feature)
   const results: InterferenceResult[] = []
+  const layers = runtime.operationalLayers
+  const concurrency = 6
+  let cursor = 0
+  let failedLayers = 0
 
-  const tasks = runtime.operationalLayers.map(async (item) => {
-    try {
-      await item.layer.load()
-      const query = item.layer.createQuery()
-      query.geometry = geom
-      query.spatialRelationship = 'intersects'
-      query.outFields = ['*']
-      query.returnGeometry = false
-      const res = await item.layer.queryFeatures(query)
-      if (res.features.length > 0) {
-        const firstAttrs = (res.features[0].attributes || {}) as Record<string, unknown>
-        const { legendColor, legendLabel } = resolveLegendFromRenderer(item.layer, firstAttrs)
-        const { finding, detail, cleanAttributes } = summarizeAttributes(
-          firstAttrs,
-          item.title,
-          legendLabel
-        )
-        results.push({
-          id: uid('inf'),
-          layerId: item.id,
-          group: item.group,
-          layerName: item.title,
-          findingText: finding,
-          detailText: detail || `${res.features.length} registro(s) intersectado(s)`,
-          attributes: cleanAttributes,
-          legendColor,
-          legendLabel,
-          featureCount: res.features.length,
-          source: `Monitora-DF / ${item.groupTitle}`,
-          selected: true,
-          mapImageDataUrl: '',
-        })
+  const queryOneLayer = async (item: DiscoveredOperationalLayer) => {
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        if (!item.layer.loaded) await item.layer.load()
+        const query = item.layer.createQuery()
+        query.geometry = geom
+        query.spatialRelationship = 'intersects'
+        query.outFields = ['*']
+        query.returnGeometry = false
+        const res = await item.layer.queryFeatures(query)
+        if (res.features.length > 0) {
+          const firstAttrs = (res.features[0].attributes || {}) as Record<string, unknown>
+          const { legendColor, legendLabel } = resolveLegendFromRenderer(item.layer, firstAttrs)
+          const { finding, detail, cleanAttributes } = summarizeAttributes(
+            firstAttrs,
+            item.title,
+            legendLabel
+          )
+          results.push({
+            id: uid('inf'),
+            layerId: item.id,
+            group: item.group,
+            layerName: item.title,
+            findingText: finding,
+            detailText: detail || `${res.features.length} registro(s) intersectado(s)`,
+            attributes: cleanAttributes,
+            legendColor,
+            legendLabel,
+            featureCount: res.features.length,
+            source: `Monitora-DF / ${item.groupTitle}`,
+            selected: true,
+            mapImageDataUrl: '',
+          })
+        }
+        return
+      } catch (err) {
+        if (attempt === 1) {
+          await new Promise((r) => setTimeout(r, 350))
+        } else {
+          failedLayers++
+          const reason = err instanceof Error ? err.message : String(err)
+          onLog?.(`Aviso: falha ao consultar "${item.title}" após 2 tentativas (${reason}).`)
+        }
       }
-    } catch (err) {
-      console.warn(`Falha ao consultar camada "${item.title}":`, err)
+    }
+  }
+
+  const workers = Array.from({ length: Math.min(concurrency, layers.length) }, async () => {
+    while (cursor < layers.length) {
+      const idx = cursor++
+      await queryOneLayer(layers[idx])
     }
   })
 
-  await Promise.all(tasks)
+  await Promise.all(workers)
+  if (failedLayers > 0) {
+    onLog?.(`Resumo da consulta: ${results.length} interferência(s), ${failedLayers} camada(s) indisponível(is).`)
+  }
   return sortInterferencesOfficial(results)
 }
 
@@ -675,7 +699,8 @@ async function compositeLegendCard(
 export async function captureNativeLayerMaps(
   runtime: UgmMapRuntime,
   item: UgmQueueItem,
-  onProgress?: (msg: string) => void
+  onProgress?: (msg: string) => void,
+  onLog?: (msg: string) => void
 ): Promise<{ situationMapDataUrl: string; layerImages: Record<string, string> }> {
   const { view, webMap, operationalLayers } = runtime
   const savedVisibility = new Map<Layer, boolean>()
@@ -696,17 +721,25 @@ export async function captureNativeLayerMaps(
     })
   }
 
+  let situationMapDataUrl = item.situationMapDataUrl || ''
+  const layerImages: Record<string, string> = {}
+
   try {
     await showFeatureOnArcGISView(runtime, item.feature)
+    await new Promise((r) => setTimeout(r, 350))
 
-    // 1. MAPA 1: SITUAÇÃO (only basemap + red AOI polygon)
+    // 1. MAPA 1: SITUAÇÃO
     hideAllOperational()
     onProgress?.(`Capturando Mapa 1 (Situação) — UGM ${item.ugmNumber}/${item.ugmYear}...`)
     await waitForLayerRender(view, null)
-    const sitShot = await view.takeScreenshot({ format: 'jpg', quality: 92, width: 1280, height: 780 })
+    try {
+      const sitShot = await view.takeScreenshot({ format: 'jpg', quality: 88, width: 1080, height: 660 })
+      situationMapDataUrl = sitShot.dataUrl
+    } catch (err) {
+      onLog?.(`Aviso: falha ao capturar Mapa 1 do UGM ${item.ugmNumber}: ${err instanceof Error ? err.message : String(err)}`)
+    }
 
-    // 2. Capture each selected layer strictly in OFFICIAL ORDER (Fundiária → Urbanística → Ambiental → Outras)
-    const layerImages: Record<string, string> = {}
+    // 2. Capture each selected layer strictly in OFFICIAL ORDER
     const orderedSelected = sortInterferencesOfficial(item.interferences.filter((i) => i.selected))
 
     for (let idx = 0; idx < orderedSelected.length; idx++) {
@@ -714,20 +747,26 @@ export async function captureNativeLayerMaps(
       const target = operationalLayers.find((op) => op.id === inf.layerId)
       if (!target) continue
 
-      hideAllOperational()
-      target.parents.forEach((p) => {
-        p.visible = true
-      })
-      target.layer.visible = true
+      try {
+        hideAllOperational()
+        target.parents.forEach((p) => {
+          p.visible = true
+        })
+        target.layer.visible = true
 
-      onProgress?.(`Capturando Mapa ${idx + 2}/${orderedSelected.length + 1}: ${inf.layerName}...`)
-      await waitForLayerRender(view, target.layer)
-      const shot = await view.takeScreenshot({ format: 'jpg', quality: 91, width: 1280, height: 780 })
-      layerImages[inf.id] = await compositeLegendCard(shot.dataUrl, inf)
+        onProgress?.(`UGM ${item.ugmNumber} • Mapa ${idx + 2}/${orderedSelected.length + 1}: ${inf.layerName}...`)
+        await waitForLayerRender(view, target.layer)
+        const shot = await view.takeScreenshot({ format: 'jpg', quality: 86, width: 1080, height: 660 })
+        layerImages[inf.id] = await compositeLegendCard(shot.dataUrl, inf)
+        // Brief cooldown to keep WebGL memory stable on large batches
+        await new Promise((r) => setTimeout(r, 150))
+      } catch (err) {
+        onLog?.(`Aviso: falha ao capturar "${inf.layerName}" no UGM ${item.ugmNumber}: ${err instanceof Error ? err.message : String(err)}`)
+      }
     }
 
     return {
-      situationMapDataUrl: sitShot.dataUrl,
+      situationMapDataUrl,
       layerImages,
     }
   } finally {
