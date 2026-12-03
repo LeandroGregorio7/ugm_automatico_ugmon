@@ -1,5 +1,15 @@
 import JSZip from 'jszip'
-import shp from 'shpjs'
+function loadBrowserShp(): Promise<(buf: ArrayBuffer) => Promise<any>> {
+  const w = window as unknown as { shp?: (buf: ArrayBuffer) => Promise<any> }
+  if (w.shp) return Promise.resolve(w.shp)
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script')
+    s.src = 'https://cdn.jsdelivr.net/npm/shpjs@4.0.4/dist/shp.min.js'
+    s.onload = () => (w.shp ? resolve(w.shp) : reject(new Error('Falha ao carregar leitor SHP')))
+    s.onerror = () => reject(new Error('Falha ao carregar leitor SHP'))
+    document.head.appendChild(s)
+  })
+}
 import type { GeometryMetrics, SimpleGeoJSONFeature } from '@/types/ugm'
 
 export function uid(prefix = 'ugm'): string {
@@ -184,7 +194,8 @@ export async function parseUploadedGeoFiles(fileList: FileList | File[]): Promis
         }
       }
     } else if (ext === 'zip') {
-      const geojson = await shp(await file.arrayBuffer())
+      const shpParser = await loadBrowserShp()
+      const geojson = await shpParser(await file.arrayBuffer())
       const collections = Array.isArray(geojson) ? geojson : [geojson]
       for (const col of collections) {
         for (const f of col.features || []) {
