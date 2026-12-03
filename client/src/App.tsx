@@ -74,14 +74,14 @@ export default function App() {
   const runtimeRef = useRef<UgmMapRuntime | null>(null)
   const reportRootRef = useRef<HTMLDivElement | null>(null)
 
-  const [settings, setSettings] = useState&lt;PortalSettings&gt;(loadSavedSettings)
+  const [settings, setSettings] = useState<PortalSettings>(loadSavedSettings)
   const [mapStatus, setMapStatus] = useState<'connecting' | 'ready' | 'error'>('connecting')
   const [mapError, setMapError] = useState('')
   const [layerCount, setLayerCount] = useState(0)
   const [busyMessage, setBusyMessage] = useState('')
   const [toast, setToast] = useState('')
 
-  const [activeTab, setActiveTab] = useState&lt;TabKey&gt;('input')
+  const [activeTab, setActiveTab] = useState<TabKey>('input')
   const [showPortalModal, setShowPortalModal] = useState(false)
   const [showHelpModal, setShowHelpModal] = useState(false)
 
@@ -216,7 +216,7 @@ export default function App() {
   const handleFieldBlur = (
     field: 'ugmNumber' | 'date' | 'seiProcess' | 'address' | 'introText' | 'conclusionText' | 'author' | 'role' | 'reg',
     allowEmpty = false
-  ) => (e: React.FocusEvent&lt;HTMLElement&gt;) => {
+  ) => (e: React.FocusEvent<HTMLElement>) => {
     const raw = e.currentTarget?.textContent ?? ''
     const val = allowEmpty ? raw : raw.trim()
     updateActiveItem((it) => ({
@@ -375,7 +375,7 @@ export default function App() {
     for (const f of Array.from(files)) {
       const match = f.name.match(/20[1-2][0-9]/)
       const year = uploadHistYear === 'auto' ? (match ? match[0] : '2025') : uploadHistYear
-      const dataUrl = await new Promise&lt;string&gt;((resolve) => {
+      const dataUrl = await new Promise<string>((resolve) => {
         const reader = new FileReader()
         reader.onload = () => resolve(String(reader.result || ''))
         reader.readAsDataURL(f)
@@ -412,27 +412,27 @@ export default function App() {
   ]
 
   return (
-    &lt;div className=&quot;min-h-screen flex flex-col bg-[#F4F6F9]&quot;&gt;
+    <div className="min-h-screen flex flex-col bg-[#F4F6F9]">
       {/* TOP BAR */}
-      &lt;header className=&quot;bg-[#0F3D5E] text-white border-b border-[#0a2b42] px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 shrink-0&quot;&gt;
-        &lt;div className=&quot;flex items-center gap-3 min-w-0&quot;&gt;
-          &lt;div className=&quot;bg-white rounded px-1.5 py-1 flex items-center justify-center shrink-0&quot;&gt;
-            &lt;img src={LOGO_URL} alt=&quot;DF Legal&quot; className=&quot;h-7 w-auto object-contain&quot; /&gt;
-          &lt;/div&gt;
-          &lt;div className=&quot;min-w-0&quot;&gt;
-            &lt;div className=&quot;flex items-center gap-2&quot;&gt;
-              &lt;h1 className=&quot;text-sm sm:text-base font-bold tracking-tight truncate&quot;&gt;
+      <header className="bg-[#0F3D5E] text-white border-b border-[#0a2b42] px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 shrink-0">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="bg-white rounded px-1.5 py-1 flex items-center justify-center shrink-0">
+            <img src={LOGO_URL} alt="DF Legal" className="h-7 w-auto object-contain" />
+          </div>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <h1 className="text-sm sm:text-base font-bold tracking-tight truncate">
                 UGMON • Gerador de Relatórios UGM
-              &lt;/h1&gt;
-              &lt;span className=&quot;hidden sm:inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold bg-[#0079C1] text-white&quot;&gt;
+              </h1>
+              <span className="hidden sm:inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold bg-[#0079C1] text-white">
                 ArcGIS Enterprise Native
-              &lt;/span&gt;
-            &lt;/div&gt;
-            &lt;p className=&quot;text-[11px] text-slate-300 truncate&quot;&gt;
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-300 truncate">
               Secretaria de Estado de Proteção da Ordem Urbanística — DF Legal
-            &lt;/p&gt;
-          &lt;/div&gt;
-        &lt;/div&gt;
+            </p>
+          </div>
+        </div>
 
         <div className="flex items-center gap-2 flex-wrap">
           <button
