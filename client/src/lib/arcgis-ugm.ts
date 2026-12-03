@@ -74,6 +74,21 @@ export async function ensurePortalCredential(portalUrl: string, clientId: string
 export function classifyLayerGroup(title: string, parentTitle = ''): InterferenceGroup {
   const text = `${parentTitle} ${title}`.toLowerCase()
   if (
+    text.includes('ambient') ||
+    text.includes('apa') ||
+    text.includes('app') ||
+    text.includes('sisdia') ||
+    text.includes('sema') ||
+    text.includes('ibram') ||
+    text.includes('conserv') ||
+    text.includes('parque') ||
+    text.includes('hidro') ||
+    text.includes('nascente') ||
+    text.includes('curso')
+  ) {
+    return 'ambiental'
+  }
+  if (
     text.includes('fundi') ||
     text.includes('terracap') ||
     text.includes('incra') ||
@@ -95,25 +110,11 @@ export function classifyLayerGroup(title: string, parentTitle = ''): Interferenc
     text.includes('lote') ||
     text.includes('diur') ||
     text.includes('parcelamento') ||
+    text.includes('imóveis') ||
     text.includes('ra ') ||
     text.includes('região administrativa')
   ) {
     return 'urbanistica'
-  }
-  if (
-    text.includes('ambient') ||
-    text.includes('apa') ||
-    text.includes('app') ||
-    text.includes('sisdia') ||
-    text.includes('sema') ||
-    text.includes('ibram') ||
-    text.includes('conserv') ||
-    text.includes('parque') ||
-    text.includes('hidro') ||
-    text.includes('nascente') ||
-    text.includes('curso')
-  ) {
-    return 'ambiental'
   }
   return 'outras'
 }
@@ -296,18 +297,34 @@ export async function showFeatureOnArcGISView(runtime: UgmMapRuntime, feature: S
 }
 
 function summarizeAttributes(attrs: Record<string, unknown>, layerTitle: string): { finding: string; detail: string } {
-  const skip = ['objectid', 'fid', 'globalid', 'shape', 'st_area', 'st_length', 'shape_length', 'shape_area']
+  const skip = [
+    'objectid', 'fid', 'gid', 'id', 'globalid', 'shape',
+    'st_area', 'st_length', 'shape_length', 'shape_area',
+    'area_calculada', 'area_max', 'pu_tipo',
+  ]
+  const preferred = [
+    'zona', 'subzona', 'legenda_padrao', 'sit_fundiaria',
+    'fazenda', 'nome', 'macrozona', 'pu_projeto',
+    'pu_end_cart', 'sigla', 'descricao',
+  ]
+
   const entries = Object.entries(attrs).filter(
     ([k, v]) =>
       v !== null &&
       v !== undefined &&
       String(v).trim() !== '' &&
-      !skip.some((s) => k.toLowerCase().includes(s))
+      !skip.includes(k.toLowerCase()) &&
+      !skip.some((s) => s.length > 3 && k.toLowerCase().includes(s))
   )
-  const primaryVal = entries[0]?.[1]
-  const finding = primaryVal
-    ? `Incide em ${layerTitle} — ${String(primaryVal)}`
-    : `Incide em ${layerTitle}`
+
+  const best = preferred
+    .map((p) => entries.find(([k]) => k.toLowerCase() === p || k.toLowerCase().includes(p)))
+    .filter((x): x is [string, unknown] => Boolean(x))
+    .slice(0, 2)
+    .map(([, v]) => String(v).trim())
+
+  const label = best.length > 0 ? best.join(' — ') : entries[0]?.[1] ? String(entries[0][1]).trim() : ''
+  const finding = label ? `Incide em ${layerTitle}: ${label}` : `Incide em ${layerTitle}`
   const detail = entries
     .slice(0, 5)
     .map(([k, v]) => `${k}: ${String(v)}`)
@@ -388,7 +405,6 @@ export async function captureNativeLayerMaps(
   try {
     await showFeatureOnArcGISView(runtime, item.feature)
 
-    // Hide all operational layers for Map 1 (Situation)
     operationalLayers.forEach((op) => {
       op.layer.visible = false
     })
@@ -423,7 +439,6 @@ export async function captureNativeLayerMaps(
       layerImages,
     }
   } finally {
-    // Restore original layer visibility
     savedVisibility.forEach((vis, layer) => {
       layer.visible = vis
     })
