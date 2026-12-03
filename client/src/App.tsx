@@ -1,3 +1,4 @@
+import type React from 'react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Archive,
@@ -73,14 +74,14 @@ export default function App() {
   const runtimeRef = useRef<UgmMapRuntime | null>(null)
   const reportRootRef = useRef<HTMLDivElement | null>(null)
 
-  const [settings, setSettings] = useState<PortalSettings>(loadSavedSettings)
+  const [settings, setSettings] = useState&lt;PortalSettings&gt;(loadSavedSettings)
   const [mapStatus, setMapStatus] = useState<'connecting' | 'ready' | 'error'>('connecting')
   const [mapError, setMapError] = useState('')
   const [layerCount, setLayerCount] = useState(0)
   const [busyMessage, setBusyMessage] = useState('')
   const [toast, setToast] = useState('')
 
-  const [activeTab, setActiveTab] = useState<TabKey>('input')
+  const [activeTab, setActiveTab] = useState&lt;TabKey&gt;('input')
   const [showPortalModal, setShowPortalModal] = useState(false)
   const [showHelpModal, setShowHelpModal] = useState(false)
 
@@ -210,6 +211,18 @@ export default function App() {
   const updateActiveItem = (updater: (item: UgmQueueItem) => UgmQueueItem) => {
     if (!activeId) return
     setQueue((prev) => prev.map((it) => (it.id === activeId ? updater(it) : it)))
+  }
+
+  const handleFieldBlur = (
+    field: 'ugmNumber' | 'date' | 'seiProcess' | 'address' | 'introText' | 'conclusionText' | 'author' | 'role' | 'reg',
+    allowEmpty = false
+  ) => (e: React.FocusEvent&lt;HTMLElement&gt;) => {
+    const raw = e.currentTarget?.textContent ?? ''
+    const val = allowEmpty ? raw : raw.trim()
+    updateActiveItem((it) => ({
+      ...it,
+      [field]: allowEmpty ? val : val || it[field],
+    }))
   }
 
   const handleUploadFiles = async (files: FileList | null) => {
@@ -362,7 +375,7 @@ export default function App() {
     for (const f of Array.from(files)) {
       const match = f.name.match(/20[1-2][0-9]/)
       const year = uploadHistYear === 'auto' ? (match ? match[0] : '2025') : uploadHistYear
-      const dataUrl = await new Promise<string>((resolve) => {
+      const dataUrl = await new Promise&lt;string&gt;((resolve) => {
         const reader = new FileReader()
         reader.onload = () => resolve(String(reader.result || ''))
         reader.readAsDataURL(f)
@@ -399,27 +412,27 @@ export default function App() {
   ]
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#F4F6F9]">
+    &lt;div className=&quot;min-h-screen flex flex-col bg-[#F4F6F9]&quot;&gt;
       {/* TOP BAR */}
-      <header className="bg-[#0F3D5E] text-white border-b border-[#0a2b42] px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 shrink-0">
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="bg-white rounded px-1.5 py-1 flex items-center justify-center shrink-0">
-            <img src={LOGO_URL} alt="DF Legal" className="h-7 w-auto object-contain" />
-          </div>
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <h1 className="text-sm sm:text-base font-bold tracking-tight truncate">
+      &lt;header className=&quot;bg-[#0F3D5E] text-white border-b border-[#0a2b42] px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 shrink-0&quot;&gt;
+        &lt;div className=&quot;flex items-center gap-3 min-w-0&quot;&gt;
+          &lt;div className=&quot;bg-white rounded px-1.5 py-1 flex items-center justify-center shrink-0&quot;&gt;
+            &lt;img src={LOGO_URL} alt=&quot;DF Legal&quot; className=&quot;h-7 w-auto object-contain&quot; /&gt;
+          &lt;/div&gt;
+          &lt;div className=&quot;min-w-0&quot;&gt;
+            &lt;div className=&quot;flex items-center gap-2&quot;&gt;
+              &lt;h1 className=&quot;text-sm sm:text-base font-bold tracking-tight truncate&quot;&gt;
                 UGMON • Gerador de Relatórios UGM
-              </h1>
-              <span className="hidden sm:inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold bg-[#0079C1] text-white">
+              &lt;/h1&gt;
+              &lt;span className=&quot;hidden sm:inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold bg-[#0079C1] text-white&quot;&gt;
                 ArcGIS Enterprise Native
-              </span>
-            </div>
-            <p className="text-[11px] text-slate-300 truncate">
+              &lt;/span&gt;
+            &lt;/div&gt;
+            &lt;p className=&quot;text-[11px] text-slate-300 truncate&quot;&gt;
               Secretaria de Estado de Proteção da Ordem Urbanística — DF Legal
-            </p>
-          </div>
-        </div>
+            &lt;/p&gt;
+          &lt;/div&gt;
+        &lt;/div&gt;
 
         <div className="flex items-center gap-2 flex-wrap">
           <button
@@ -1220,12 +1233,7 @@ export default function App() {
                                       <span
                                         contentEditable
                                         suppressContentEditableWarning
-                                        onBlur={(e) =>
-                                          updateActiveItem((it) => ({
-                                            ...it,
-                                            ugmNumber: e.currentTarget.textContent?.trim() || it.ugmNumber,
-                                          }))
-                                        }
+                                        onBlur={handleFieldBlur('ugmNumber')}
                                         className="editable-field"
                                       >
                                         {activeItem.ugmNumber}
@@ -1238,12 +1246,7 @@ export default function App() {
                                   <div
                                     contentEditable
                                     suppressContentEditableWarning
-                                    onBlur={(e) =>
-                                      updateActiveItem((it) => ({
-                                        ...it,
-                                        date: e.currentTarget.textContent?.trim() || it.date,
-                                      }))
-                                    }
+                                    onBlur={handleFieldBlur('date')}
                                     className="editable-field"
                                   >
                                     {activeItem.date}
@@ -1251,12 +1254,7 @@ export default function App() {
                                   <div
                                     contentEditable
                                     suppressContentEditableWarning
-                                    onBlur={(e) =>
-                                      updateActiveItem((it) => ({
-                                        ...it,
-                                        seiProcess: e.currentTarget.textContent?.trim() || it.seiProcess,
-                                      }))
-                                    }
+                                    onBlur={handleFieldBlur('seiProcess')}
                                     className="editable-field mt-1"
                                   >
                                     {activeItem.seiProcess}
@@ -1268,12 +1266,7 @@ export default function App() {
                                 <span
                                   contentEditable
                                   suppressContentEditableWarning
-                                  onBlur={(e) =>
-                                    updateActiveItem((it) => ({
-                                      ...it,
-                                      address: e.currentTarget.textContent?.trim() || it.address,
-                                    }))
-                                  }
+                                  onBlur={handleFieldBlur('address')}
                                   className="editable-field"
                                 >
                                   {activeItem.address}
@@ -1403,12 +1396,7 @@ export default function App() {
                           <p
                             contentEditable
                             suppressContentEditableWarning
-                            onBlur={(e) =>
-                              updateActiveItem((it) => ({
-                                ...it,
-                                introText: e.currentTarget.textContent || '',
-                              }))
-                            }
+                            onBlur={handleFieldBlur('introText', true)}
                             className="editable-field"
                           >
                             {activeItem.introText}
@@ -1416,12 +1404,7 @@ export default function App() {
                           <p
                             contentEditable
                             suppressContentEditableWarning
-                            onBlur={(e) =>
-                              updateActiveItem((it) => ({
-                                ...it,
-                                conclusionText: e.currentTarget.textContent || '',
-                              }))
-                            }
+                            onBlur={handleFieldBlur('conclusionText', true)}
                             className="editable-field whitespace-pre-line"
                           >
                             {activeItem.conclusionText}
@@ -1434,12 +1417,7 @@ export default function App() {
                           <span
                             contentEditable
                             suppressContentEditableWarning
-                            onBlur={(e) =>
-                              updateActiveItem((it) => ({
-                                ...it,
-                                author: e.currentTarget.textContent || it.author,
-                              }))
-                            }
+                            onBlur={handleFieldBlur('author')}
                             className="editable-field"
                           >
                             {activeItem.author}
@@ -1448,12 +1426,7 @@ export default function App() {
                         <div
                           contentEditable
                           suppressContentEditableWarning
-                          onBlur={(e) =>
-                            updateActiveItem((it) => ({
-                              ...it,
-                              role: e.currentTarget.textContent || it.role,
-                            }))
-                          }
+                          onBlur={handleFieldBlur('role')}
                           className="editable-field"
                         >
                           {activeItem.role}
@@ -1463,12 +1436,7 @@ export default function App() {
                           <span
                             contentEditable
                             suppressContentEditableWarning
-                            onBlur={(e) =>
-                              updateActiveItem((it) => ({
-                                ...it,
-                                reg: e.currentTarget.textContent || it.reg,
-                              }))
-                            }
+                            onBlur={handleFieldBlur('reg')}
                             className="editable-field"
                           >
                             {activeItem.reg}
