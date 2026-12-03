@@ -47,7 +47,9 @@ import {
   computeTemporalChanges,
   detectBuildingsInImage,
   renderAnnotatedDetectionImage,
+  type BorderMaskColor,
   type ConfidenceProfileAnalysis,
+  type TemporalCountRow,
 } from '@/lib/building-detector'
 import {
   buildDocxBlob,
@@ -118,6 +120,10 @@ export default function App() {
   const [detectMinConf, setDetectMinConf] = useState(DEFAULT_DETECTION_OPTIONS.minConfidence)
   const [detectMinArea, setDetectMinArea] = useState(DEFAULT_DETECTION_OPTIONS.minAreaPx)
   const [confProfile, setConfProfile] = useState<ConfidenceProfileAnalysis | null>(null)
+  const [borderMaskColor, setBorderMaskColor] = useState<BorderMaskColor>('none')
+  const [multiPolySummary, setMultiPolySummary] = useState<
+    Array<{ polygonIndex: number; rows: TemporalCountRow[] }>
+  >([])
   const [inspectorIdx, setInspectorIdx] = useState<number | null>(null)
   const [inspectorZoom, setInspectorZoom] = useState<number>(150)
 
@@ -439,7 +445,8 @@ export default function App() {
       const profile = await analyzeConfidenceProfile(
         activeItem.histImages,
         detectMinArea,
-        DEFAULT_DETECTION_OPTIONS.maxAreaPx
+        DEFAULT_DETECTION_OPTIONS.maxAreaPx,
+        borderMaskColor
       )
       setConfProfile(profile)
       setDetectMinConf(profile.suggestedThreshold)
@@ -466,6 +473,7 @@ export default function App() {
       const rawPerImg: Array<{
         img: (typeof sortedImgs)[number]
         buildings: Awaited<ReturnType<typeof detectBuildingsInImage>>['buildings']
+        polygons: Awaited<ReturnType<typeof detectBuildingsInImage>>['polygons']
       }> = []
       const yearlyDetections: Array<{
         year: number
@@ -479,8 +487,9 @@ export default function App() {
           minConfidence: confToUse,
           minAreaPx: areaToUse,
           maxAreaPx: DEFAULT_DETECTION_OPTIONS.maxAreaPx,
+          borderColor: borderMaskColor,
         })
-        rawPerImg.push({ img, buildings: res.buildings })
+        rawPerImg.push({ img, buildings: res.buildings, polygons: res.polygons })
         const parsedYear = parseInt(img.year, 10)
         if (!Number.isNaN(parsedYear)) {
           yearlyDetections.push({ year: parsedYear, buildings: res.buildings })
@@ -498,7 +507,8 @@ export default function App() {
           entry.img.year,
           entry.buildings,
           confToUse,
-          row ? { added: row.added, removed: row.removed } : undefined
+          row ? { added: row.added, removed: row.removed } : undefined,
+          entry.polygons
         )
         updatedImages.push({
           ...entry.img,
@@ -522,7 +532,24 @@ export default function App() {
         occupancy: temporalRows.length > 0 ? temporalRows : it.occupancy,
         conclusionText: `${dynamicNote}${methodNote}`,
       }))
-      notify(`Detecção concluída! ${temporalRows.length} ano(s) quantificados com adições e remoções.`)
+      const maxPolyIdx = Math.max(0, ...rawPerImg.flatMap((e) => e.polygons.map((p) => p.index)))
+      if (maxPolyIdx >= 2) {
+        const summaries: Array<{ polygonIndex: number; rows: TemporalCountRow[] }> = []
+        for (let pIdx = 1; pIdx <= maxPolyIdx; pIdx++) {
+          const yearlyForPoly = rawPerImg
+            .map((e) => ({
+              year: parseInt(e.img.year, 10),
+              buildings: e.buildings.filter((b) => b.polygonIndex === pIdx),
+            }))
+            .filter((x) => !Number.isNaN(x.year))
+          summaries.push({ polygonIndex: pIdx, rows: computeTemporalChanges(yearlyForPoly) })
+        }
+        setMultiPolySummary(summaries)
+        notify(`Detecção concluída em ${maxPolyIdx} polígonos isolados! Você pode distribuir para a fila.`)
+      } else {
+        setMultiPolySummary([])
+        notify(`Detecção concluída! ${temporalRows.length} ano(s) quantificados com adições e remoções.`)
+      }
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Erro na detecção automática.')
     } finally {
@@ -1294,6 +1321,74 @@ export default function App() {
                               </div>
                             </div>
                           )}
+                          {/* Border Color Mask Selector for Google Earth Pro Polygons */}
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                            <span className="font-semibold text-[#0F3D5E]">Máscara no Print RGB:</span>
+                            {(
+                              [
+                                ['none', 'Imagem Inteira'],
+                                ['yellow', 'Borda Amarela'],
+                                ['red', 'Borda Vermelha'],
+                                ['cyan', 'Borda Ciano'],
+                              ] as Array<[BorderMaskColor, string]>
+                            ).map(([val, lbl]) => (
+                              <button
+                                key={val}
+                                onClick={() => setBorderMaskColor(val)}
+                                className={`px-2 py-0.5 rounded border text-[10px] font-semibold transition ${
+                                  borderMaskColor === val
+                                    ? 'bg-[#0F3D5E] text-white border-[#0F3D5E]'
+                                    : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                                }`}
+                              >
+                                {lbl}
+                              </button>
+                            ))}
+                          </div>
+
+                          {multiPolySummary.length >= 2 && (
+                            <div className="bg-emerald-50 border border-emerald-300 rounded p-2 space-y-1.5 text-[11px]">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-bold text-emerald-900">
+                                  {multiPolySummary.length} polígonos isolados detectados no print!
+                                </span>
+                                <button
+                                  onClick={() => {
+                                    if (!activeItem) return
+                                    setQueue((prev) =>
+                                      prev.map((qItem, idx) => {
+                                        const poly = multiPolySummary[idx]
+                                        if (!poly) return qItem
+                                        return {
+                                          ...qItem,
+                                          occupancy: poly.rows,
+                                          histImages: activeItem.histImages,
+                                        }
+                                      })
+                                    )
+                                    notify(
+                                      `Contagens dos ${multiPolySummary.length} polígonos distribuídas para os relatórios da fila!`
+                                    )
+                                  }}
+                                  className="px-2.5 py-1 rounded bg-[#00897B] text-white text-[10px] font-bold hover:bg-[#007568]"
+                                >
+                                  Distribuir para a Fila ({Math.min(multiPolySummary.length, queue.length)} UGM)
+                                </button>
+                              </div>
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                                {multiPolySummary.map((mp) => {
+                                  const last = mp.rows[mp.rows.length - 1]
+                                  return (
+                                    <div key={mp.polygonIndex} className="bg-white border border-emerald-200 rounded px-2 py-1 text-[10px]">
+                                      <strong>Área {mp.polygonIndex}:</strong>{' '}
+                                      {last ? `Total ${last.total} (+${last.added} / -${last.removed} em ${last.year})` : '—'}
+                                    </div>
+                                  )
+                                })}
+                              </div>
+                            </div>
+                          )}
+
                           <div className="grid grid-cols-2 gap-3 text-[11px] text-slate-700">
                             <label className="flex flex-col gap-0.5">
                               <span>Confiança mínima: <strong>{detectMinConf.toFixed(2)}</strong></span>
