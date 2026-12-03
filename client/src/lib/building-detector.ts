@@ -10,8 +10,8 @@ export interface DetectedBuilding {
 }
 
 export interface DetectionOptions {
-  minConfidence: number // 0.45 .. 0.85 (default 0.56)
-  minAreaPx: number     // default 28 (at 900px analysis width)
+  minConfidence: number // 0.45 .. 0.85 (default 0.58)
+  minAreaPx: number     // default 22 (at 900px analysis width)
   maxAreaPx: number     // default 5500
 }
 
@@ -21,9 +21,26 @@ export interface ImageDetectionResult {
   annotatedDataUrl: string
 }
 
+export interface ThresholdPreviewPoint {
+  threshold: number
+  avgCount: number
+  minCount: number
+  maxCount: number
+  stabilityScore: number // 0..100 (higher = more consistent across years)
+}
+
+export interface ConfidenceProfileAnalysis {
+  recommendedMin: number
+  recommendedMax: number
+  suggestedThreshold: number
+  totalCandidates: number
+  distribution: ThresholdPreviewPoint[]
+  summary: string
+}
+
 export const DEFAULT_DETECTION_OPTIONS: DetectionOptions = {
-  minConfidence: 0.56,
-  minAreaPx: 28,
+  minConfidence: 0.58,
+  minAreaPx: 22,
   maxAreaPx: 5500,
 }
 
@@ -57,16 +74,72 @@ function rgbToHsv(r: number, g: number, b: number): [number, number, number] {
 }
 
 /**
- * Lightweight browser-native overhead building detector tuned for Google Earth Pro
- * satellite imagery in Cerrado/DF (terracotta ceramic, fiber-cement gray, metallic/white roofs).
- * Combines spectral roof likelihood, Sobel edge energy, morphological filtering,
- * and connected-component geometry scoring.
+ * Computes 2%-98% per-channel percentile bounds to remove atmospheric haze / blue tint
+ * differences between Google Earth Pro historical dates (e.g., hazy 2024 vs crisp 2018).
  */
-export async function detectBuildingsInImage(
+function computeChannelStretch(data: Uint8ClampedArray, totalPx: number) {
+  const histR = new Uint32Array(256)
+  const histG = new Uint32Array(256)
+  const histB = new Uint32Array(256)
+  let validCount = 0
+
+  for (let i = 0; i < totalPx; i++) {
+    const p = i * 4
+    const r = data[p]
+    const g = data[p + 1]
+    const b = data[p + 2]
+    if (r < 12 && g < 12 && b < 12) continue
+    histR[r]++
+    histG[g]++
+    histB[b]++
+    validCount++
+  }
+
+  const findBounds = (hist: Uint32Array): [number, number] => {
+    if (validCount === 0) return [0, 255]
+    const loTarget = validCount * 0.02
+    const hiTarget = validCount * 0.98
+    let acc = 0
+    let lo = 0
+    let hi = 255
+    for (let v = 0; v < 256; v++) {
+      acc += hist[v]
+      if (acc >= loTarget) {
+        lo = v
+        break
+      }
+    }
+    acc = 0
+    for (let v = 0; v < 256; v++) {
+      acc += hist[v]
+      if (acc >= hiTarget) {
+        hi = v
+        break
+      }
+    }
+    return [lo, Math.max(lo + 20, hi)]
+  }
+
+  return {
+    r: findBounds(histR),
+    g: findBounds(histG),
+    b: findBounds(histB),
+  }
+}
+
+/**
+ * Extracts all candidate building blobs above a low floor (0.38) with radiometric normalization.
+ */
+async function extractBuildingCandidates(
   dataUrl: string,
-  yearLabel: string,
-  options: DetectionOptions = DEFAULT_DETECTION_OPTIONS
-): Promise<ImageDetectionResult> {
+  minAreaPx: number,
+  maxAreaPx: number
+): Promise<{
+  img: HTMLImageElement
+  targetW: number
+  targetH: number
+  candidates: DetectedBuilding[]
+}> {
   const img = await loadImage(dataUrl)
   const targetW = Math.min(900, img.naturalWidth || img.width || 900)
   const scale = targetW / (img.naturalWidth || img.width || targetW)
@@ -83,54 +156,48 @@ export async function detectBuildingsInImage(
   const data = imgData.data
   const totalPx = targetW * targetH
 
-  // 1. Grayscale & Roof Spectral Score per pixel
+  const stretch = computeChannelStretch(data, totalPx)
+  const norm = (val: number, [lo, hi]: [number, number]) =>
+    Math.max(0, Math.min(255, ((val - lo) / (hi - lo)) * 255))
+
   const gray = new Float32Array(totalPx)
   const roofScore = new Float32Array(totalPx)
 
   for (let i = 0; i < totalPx; i++) {
     const p = i * 4
-    const r = data[p]
-    const g = data[p + 1]
-    const b = data[p + 2]
-    gray[i] = 0.299 * r + 0.587 * g + 0.114 * b
+    const r0 = data[p]
+    const g0 = data[p + 1]
+    const b0 = data[p + 2]
 
-    // Skip pure black borders / cropped outside mask
-    if (r < 14 && g < 14 && b < 14) continue
-
-    // Ignore Google Earth UI watermark strips at very bottom/top edges
+    if (r0 < 14 && g0 < 14 && b0 < 14) continue
     const y = Math.floor(i / targetW)
     if (y < targetH * 0.03 || y > targetH * 0.94) continue
 
-    const [h, s, v] = rgbToHsv(r, g, b)
-    const exg = (2 * g - r - b) / 255 // Excess Green Index (vegetation)
+    const r = norm(r0, stretch.r)
+    const g = norm(g0, stretch.g)
+    const b = norm(b0, stretch.b)
+    gray[i] = 0.299 * r + 0.587 * g + 0.114 * b
 
-    // Reject green vegetation strongly
-    if (exg > 0.06 || (h >= 55 && h <= 170 && s > 0.18)) continue
-    // Reject deep shadows / dark asphalt
-    if (v < 0.28) continue
+    const [h, s, v] = rgbToHsv(r, g, b)
+    const exg = (2 * g - r - b) / 255
+
+    if (exg > 0.07 || (h >= 58 && h <= 168 && s > 0.20)) continue
+    if (v < 0.26) continue
 
     let score = 0
-    // Bright metallic / white / concrete roofs
-    if (v > 0.62 && s < 0.24) {
+    if (v > 0.62 && s < 0.25) {
       score = 0.72 + (v - 0.62) * 0.65
-    }
-    // Medium-bright gray / fiber-cement / asbestos roofs
-    else if (v >= 0.44 && v <= 0.72 && s < 0.19) {
-      score = 0.56 + (0.19 - s) * 1.1
-    }
-    // Terracotta / ceramic tile roofs (distinct warm hue & moderate-high saturation)
-    else if ((h <= 34 || h >= 345) && s >= 0.22 && s <= 0.68 && v >= 0.38 && v <= 0.85) {
-      score = 0.62 + (r - g) / 255 * 0.45
-    }
-    // Blue/cyan roofs or pools/tanks
-    else if (h >= 185 && h <= 235 && s >= 0.32 && v >= 0.42) {
+    } else if (v >= 0.42 && v <= 0.74 && s < 0.20) {
+      score = 0.56 + (0.20 - s) * 1.05
+    } else if ((h <= 36 || h >= 342) && s >= 0.20 && s <= 0.70 && v >= 0.36 && v <= 0.88) {
+      score = 0.62 + ((r - g) / 255) * 0.42
+    } else if (h >= 185 && h <= 235 && s >= 0.30 && v >= 0.42) {
       score = 0.58
     }
 
     roofScore[i] = Math.min(1, score)
   }
 
-  // 2. Sobel Edge Magnitude (buildings have strong local boundary contrast vs smooth bare soil)
   const edge = new Float32Array(totalPx)
   for (let y = 1; y < targetH - 1; y++) {
     const row = y * targetW
@@ -143,14 +210,13 @@ export async function detectBuildingsInImage(
       const gy =
         -gray[idx - targetW - 1] - 2 * gray[idx - targetW] - gray[idx - targetW + 1] +
         gray[idx + targetW - 1] + 2 * gray[idx + targetW] + gray[idx + targetW + 1]
-      edge[idx] = Math.min(1, Math.hypot(gx, gy) / 420)
+      edge[idx] = Math.min(1, Math.hypot(gx, gy) / 400)
     }
   }
 
-  // 3. Binary Roof Mask + 3x3 Morphological Opening (erode -> dilate) to remove speckles
   const mask = new Uint8Array(totalPx)
   for (let i = 0; i < totalPx; i++) {
-    if (roofScore[i] >= 0.52) mask[i] = 1
+    if (roofScore[i] >= 0.50) mask[i] = 1
   }
 
   const eroded = new Uint8Array(totalPx)
@@ -183,10 +249,9 @@ export async function detectBuildingsInImage(
     }
   }
 
-  // 4. Connected Components Labeling (4-connected BFS) + Geometric & Spectral Confidence Scoring
   const visited = new Uint8Array(totalPx)
   const queue = new Int32Array(totalPx)
-  const rawBuildings: DetectedBuilding[] = []
+  const candidates: DetectedBuilding[] = []
 
   for (let start = 0; start < totalPx; start++) {
     if (!cleanMask[start] || visited[start]) continue
@@ -240,54 +305,144 @@ export async function detectBuildingsInImage(
       }
     }
 
-    if (area < options.minAreaPx || area > options.maxAreaPx) continue
+    if (area < minAreaPx || area > maxAreaPx) continue
 
     const bw = maxX - minX + 1
     const bh = maxY - minY + 1
     const bboxArea = bw * bh
     const fillRatio = area / bboxArea
     const aspect = Math.max(bw, bh) / Math.max(1, Math.min(bw, bh))
-
-    // Reject thin linear artifacts (roads, fences, polygon borders)
-    if (aspect > 4.2 || fillRatio < 0.30) continue
+    if (aspect > 4.2 || fillRatio < 0.28) continue
 
     const avgSpectral = scoreSum / area
     const avgEdge = edgeSum / area
     const rectBonus = Math.min(1, fillRatio / 0.72)
-    const edgeBonus = Math.min(1, avgEdge * 2.6)
-
+    const edgeBonus = Math.min(1, avgEdge * 2.5)
     const confidence = Math.min(
       0.98,
-      Math.max(0.35, 0.48 * avgSpectral + 0.28 * rectBonus + 0.24 * edgeBonus)
+      Math.max(0.38, 0.48 * avgSpectral + 0.28 * rectBonus + 0.24 * edgeBonus)
     )
 
-    if (confidence >= options.minConfidence) {
-      rawBuildings.push({
-        cx: sumX / area / targetW,
-        cy: sumY / area / targetH,
-        x: minX,
-        y: minY,
-        w: bw,
-        h: bh,
-        area,
-        confidence,
-      })
+    candidates.push({
+      cx: sumX / area / targetW,
+      cy: sumY / area / targetH,
+      x: minX,
+      y: minY,
+      w: bw,
+      h: bh,
+      area,
+      confidence,
+    })
+  }
+
+  return { img, targetW, targetH, candidates }
+}
+
+/**
+ * Pre-analyzes all uploaded images to compute the real confidence distribution and recommend
+ * the optimal confidence interval + threshold (balancing precision and cross-year stability).
+ */
+export async function analyzeConfidenceProfile(
+  images: Array<{ year: string; dataUrl: string }>,
+  minAreaPx = DEFAULT_DETECTION_OPTIONS.minAreaPx,
+  maxAreaPx = DEFAULT_DETECTION_OPTIONS.maxAreaPx
+): Promise<ConfidenceProfileAnalysis> {
+  const perImageCandidates: DetectedBuilding[][] = []
+  const allScores: number[] = []
+
+  for (const item of images) {
+    const { candidates } = await extractBuildingCandidates(item.dataUrl, minAreaPx, maxAreaPx)
+    perImageCandidates.push(candidates)
+    candidates.forEach((c) => allScores.push(c.confidence))
+  }
+
+  const thresholds = [0.46, 0.50, 0.54, 0.58, 0.62, 0.66, 0.70, 0.74]
+  const distribution: ThresholdPreviewPoint[] = thresholds.map((th) => {
+    const counts = perImageCandidates.map(
+      (list) => list.filter((b) => b.confidence >= th).length
+    )
+    const avg = counts.reduce((a, b) => a + b, 0) / Math.max(1, counts.length)
+    const minC = Math.min(...counts)
+    const maxC = Math.max(...counts)
+    const variance =
+      counts.reduce((acc, c) => acc + Math.pow(c - avg, 2), 0) / Math.max(1, counts.length)
+    const cv = avg > 0 ? Math.sqrt(variance) / avg : 1.5
+    const stabilityScore = Math.max(0, Math.min(100, Math.round((1 - Math.min(1, cv)) * 100)))
+    return {
+      threshold: th,
+      avgCount: Math.round(avg),
+      minCount: minC,
+      maxCount: maxC,
+      stabilityScore,
+    }
+  })
+
+  // Choose optimal threshold: non-zero average count (preferring 10..250) with highest stability and knee balance
+  const viable = distribution.filter((d) => d.avgCount >= 4)
+  let best = viable[0] || distribution[2]
+  let bestRank = -Infinity
+
+  for (const pt of viable) {
+    const countPenalty = pt.avgCount > 220 ? -25 : pt.avgCount < 8 ? -20 : 12
+    const midRangeBonus = pt.threshold >= 0.54 && pt.threshold <= 0.66 ? 15 : 0
+    const rank = pt.stabilityScore + countPenalty + midRangeBonus
+    if (rank > bestRank) {
+      bestRank = rank
+      best = pt
     }
   }
 
-  // 5. Render Annotated Detection Image (matching UGM 167/2026 visual standard)
+  // Compute recommended interval around the best threshold (45th to 80th percentile of scores)
+  const sortedScores = [...allScores].sort((a, b) => a - b)
+  const p45 = sortedScores[Math.floor(sortedScores.length * 0.45)] ?? 0.54
+  const p80 = sortedScores[Math.floor(sortedScores.length * 0.80)] ?? 0.66
+  const recMin = Number(Math.max(0.46, Math.min(best.threshold - 0.04, p45)).toFixed(2))
+  const recMax = Number(Math.min(0.76, Math.max(best.threshold + 0.04, p80)).toFixed(2))
+
+  const summary =
+    allScores.length === 0
+      ? 'Nenhum candidato encontrado. Tente diminuir o Tamanho Mínimo.'
+      : `Faixa ideal para estas ${images.length} imagem(ns): ${recMin.toFixed(2)} a ${recMax.toFixed(2)} (sugerido: ${best.threshold.toFixed(2)}, média de ~${best.avgCount} edificações/ano com ${best.stabilityScore}% de estabilidade interanual).`
+
+  return {
+    recommendedMin: recMin,
+    recommendedMax: recMax,
+    suggestedThreshold: best.threshold,
+    totalCandidates: allScores.length,
+    distribution,
+    summary,
+  }
+}
+
+export async function detectBuildingsInImage(
+  dataUrl: string,
+  yearLabel: string,
+  options: DetectionOptions = DEFAULT_DETECTION_OPTIONS
+): Promise<ImageDetectionResult> {
+  const { img, targetW, targetH, candidates } = await extractBuildingCandidates(
+    dataUrl,
+    options.minAreaPx,
+    options.maxAreaPx
+  )
+
+  const filtered = candidates.filter((b) => b.confidence >= options.minConfidence)
+
+  const outCanvas = document.createElement('canvas')
+  outCanvas.width = targetW
+  outCanvas.height = targetH
+  const ctx = outCanvas.getContext('2d')
+  if (!ctx) throw new Error('Contexto Canvas indisponível.')
+
   ctx.drawImage(img, 0, 0, targetW, targetH)
   ctx.lineWidth = 1.6
   ctx.font = 'bold 10px Arial, sans-serif'
 
-  for (const b of rawBuildings) {
-    // Cyan inner highlight + red bounding box
+  for (const b of filtered) {
     ctx.strokeStyle = 'rgba(34, 211, 238, 0.85)'
     ctx.strokeRect(b.x + 1, b.y + 1, Math.max(2, b.w - 2), Math.max(2, b.h - 2))
     ctx.strokeStyle = '#EF4444'
     ctx.strokeRect(b.x, b.y, b.w, b.h)
 
-    // Confidence label in yellow (like SAMGeo output)
     const label = b.confidence.toFixed(2)
     ctx.fillStyle = 'rgba(0, 0, 0, 0.65)'
     ctx.fillRect(b.x, Math.max(0, b.y - 11), 24, 11)
@@ -295,21 +450,20 @@ export async function detectBuildingsInImage(
     ctx.fillText(label, b.x + 2, Math.max(9, b.y - 2))
   }
 
-  // Top header badge ("Edificações Detectadas — Ano YYYY | Detectadas: N")
   ctx.fillStyle = 'rgba(0, 0, 0, 0.78)'
   ctx.fillRect(0, 0, targetW, 28)
   ctx.fillStyle = '#FFFFFF'
   ctx.font = 'bold 14px Arial, sans-serif'
   ctx.textAlign = 'left'
-  ctx.fillText(`Edificações Detectadas — Ano ${yearLabel}`, 10, 19)
+  ctx.fillText(`Edificações Detectadas — Ano ${yearLabel} (Limiar ≥ ${options.minConfidence.toFixed(2)})`, 10, 19)
   ctx.textAlign = 'right'
   ctx.fillStyle = '#FACC15'
-  ctx.fillText(`Detectadas: ${rawBuildings.length}`, targetW - 10, 19)
+  ctx.fillText(`Detectadas: ${filtered.length}`, targetW - 10, 19)
 
   return {
-    buildings: rawBuildings,
-    count: rawBuildings.length,
-    annotatedDataUrl: workCanvas.toDataURL('image/jpeg', 0.90),
+    buildings: filtered,
+    count: filtered.length,
+    annotatedDataUrl: outCanvas.toDataURL('image/jpeg', 0.90),
   }
 }
 
@@ -320,10 +474,6 @@ export interface TemporalCountRow {
   total: number
 }
 
-/**
- * Matches detected buildings chronologically across years using normalized centroid proximity
- * to automatically compute Novas (added), Removidas (removed), and Total Existente.
- */
 export function computeTemporalChanges(
   yearlyDetections: Array<{ year: number; buildings: DetectedBuilding[] }>,
   matchRadiusNormalized = 0.022
