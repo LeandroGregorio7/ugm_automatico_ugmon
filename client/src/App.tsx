@@ -93,6 +93,8 @@ export default function App() {
   const [layerCount, setLayerCount] = useState(0)
   const [busyMessage, setBusyMessage] = useState('')
   const [toast, setToast] = useState('')
+  const [logs, setLogs] = useState<string[]>([])
+  const [showLogs, setShowLogs] = useState(false)
 
   const [activeTab, setActiveTab] = useState<TabKey>('input')
   const [showPortalModal, setShowPortalModal] = useState(false)
@@ -131,6 +133,11 @@ export default function App() {
     () => queue.find((item) => item.id === activeId) || null,
     [queue, activeId]
   )
+
+  const addLog = (msg: string) => {
+    const ts = new Date().toLocaleTimeString('pt-BR')
+    setLogs((prev) => [`[${ts}] ${msg}`, ...prev].slice(0, 120))
+  }
 
   const notify = (msg: string) => {
     setToast(msg)
@@ -355,7 +362,9 @@ export default function App() {
       for (let i = 0; i < queue.length; i++) {
         const item = queue[i]
         setBusyMessage(`Analisando UGM ${item.ugmNumber}/${item.ugmYear} (${i + 1}/${queue.length})...`)
-        const interferences = await runSpatialInterference(runtime, item.feature)
+        addLog(`Consultando UGM ${item.ugmNumber}/${item.ugmYear} (${i + 1}/${queue.length})...`)
+        const interferences = await runSpatialInterference(runtime, item.feature, addLog)
+        addLog(`UGM ${item.ugmNumber}/${item.ugmYear}: ${interferences.length} interferência(s) encontrada(s).`)
         updated.push({ ...item, analyzed: true, interferences })
       }
       setQueue(updated)
@@ -389,26 +398,38 @@ export default function App() {
     const targets = captureAllBatch ? queue : activeItem ? [activeItem] : []
     if (targets.length === 0) return
 
+    addLog(`Iniciando captura de mapas para ${targets.length} relatório(s)...`)
     try {
-      const mapUpdates = new Map<string, { situationMapDataUrl: string; layerImages: Record<string, string> }>()
-      for (const item of targets) {
-        const res = await captureNativeLayerMaps(runtime, item, (msg) => setBusyMessage(msg))
-        mapUpdates.set(item.id, res)
+      for (let tIdx = 0; tIdx < targets.length; tIdx++) {
+        const item = targets[tIdx]
+        try {
+          addLog(`Capturando item ${tIdx + 1}/${targets.length}: UGM ${item.ugmNumber}/${item.ugmYear}...`)
+          const cap = await captureNativeLayerMaps(
+            runtime,
+            item,
+            (msg) => setBusyMessage(`[${tIdx + 1}/${targets.length}] ${msg}`),
+            addLog
+          )
+          // Save incrementally after each item so progress is never lost
+          setQueue((prev) =>
+            prev.map((qItem) =>
+              qItem.id !== item.id
+                ? qItem
+                : {
+                    ...qItem,
+                    situationMapDataUrl: cap.situationMapDataUrl,
+                    interferences: qItem.interferences.map((inf) => ({
+                      ...inf,
+                      mapImageDataUrl: cap.layerImages[inf.id] || inf.mapImageDataUrl,
+                    })),
+                  }
+            )
+          )
+          addLog(`UGM ${item.ugmNumber}/${item.ugmYear}: ${Object.keys(cap.layerImages).length} mapa(s) capturado(s).`)
+        } catch (err) {
+          addLog(`Erro ao capturar UGM ${item.ugmNumber}/${item.ugmYear}: ${err instanceof Error ? err.message : String(err)}`)
+        }
       }
-      setQueue((prev) =>
-        prev.map((item) => {
-          const cap = mapUpdates.get(item.id)
-          if (!cap) return item
-          return {
-            ...item,
-            situationMapDataUrl: cap.situationMapDataUrl,
-            interferences: item.interferences.map((inf) => ({
-              ...inf,
-              mapImageDataUrl: cap.layerImages[inf.id] || inf.mapImageDataUrl,
-            })),
-          }
-        })
-      )
       if (runtimeRef.current) {
         void showQueueOnArcGISView(runtimeRef.current, queue, activeId, false)
       }
@@ -2028,6 +2049,53 @@ export default function App() {
                       </div>
                     </div>
                   </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* LOG DE PROCESSAMENTO EM TEMPO REAL */}
+          <div className="bg-slate-900 text-slate-100 border-t border-slate-700 shrink-0">
+            <div className="px-3 py-1.5 flex items-center justify-between text-[11px]">
+              <button
+                onClick={() => setShowLogs((v) => !v)}
+                className="font-semibold text-sky-300 hover:text-white flex items-center gap-1.5"
+              >
+                <span>Log de Processamento ({logs.length})</span>
+                <span>{showLogs ? '▼' : '▲'}</span>
+              </button>
+              <div className="flex items-center gap-2">
+                {logs.length > 0 && (
+                  <>
+                    <button
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(logs.join('\n'))
+                        notify('Log copiado para a área de transferência!')
+                      }}
+                      className="text-[10px] px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-white"
+                    >
+                      Copiar Log
+                    </button>
+                    <button
+                      onClick={() => setLogs([])}
+                      className="text-[10px] text-slate-400 hover:text-white"
+                    >
+                      Limpar
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+            {showLogs && (
+              <div className="max-h-36 overflow-y-auto px-3 pb-2 font-mono text-[10px] space-y-0.5 text-slate-300 border-t border-slate-800 pt-1.5">
+                {logs.length === 0 ? (
+                  <div className="text-slate-500 italic">Nenhum evento registrado ainda.</div>
+                ) : (
+                  logs.map((line, i) => (
+                    <div key={i} className={line.includes('Aviso:') || line.includes('Erro') ? 'text-amber-300' : ''}>
+                      {line}
+                    </div>
+                  ))
                 )}
               </div>
             )}
