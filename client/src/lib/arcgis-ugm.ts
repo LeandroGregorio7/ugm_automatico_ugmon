@@ -34,7 +34,7 @@ import { uid } from './geo-utils'
 
 export const DEFAULT_PORTAL_SETTINGS: PortalSettings = {
   portalUrl: 'https://monitora.dflegal.df.gov.br/portal',
-  webMapId: '81e8e5a3091d43d5a39e1b75766da974',
+  webMapId: 'c69b4e4458c94c8193210e7aa97d24a4',
   oauthClientId: 'jfk16YwsZbW4Cp98',
   printServiceUrl:
     'https://monitora.dflegal.df.gov.br/server/rest/services/DF_Legal_Printer_Service_V5/GPServer/Export%20Web%20Map',
