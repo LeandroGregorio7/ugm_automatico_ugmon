@@ -41,6 +41,7 @@ export interface InterferenceResult {
   detailText: string
   attributes?: Array<{ key: string; value: string }>
   legendColor?: string
+  legendOutlineColor?: string
   legendLabel?: string
   featureCount: number
   source: string
@@ -81,6 +82,7 @@ export interface UgmQueueItem {
   analyzed: boolean
   interferences: InterferenceResult[]
   situationMapDataUrl: string
+  overviewMapDataUrl?: string
   occupancy: OccupancyRow[]
   histImages: HistoricalImage[]
 }
