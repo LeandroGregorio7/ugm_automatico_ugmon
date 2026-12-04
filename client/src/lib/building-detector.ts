@@ -72,7 +72,7 @@ export interface ConfidenceProfileAnalysis {
 export const DEFAULT_DETECTION_OPTIONS: DetectionOptions = {
   minConfidence: 0.56,
   minAreaPx: 16,
-  maxAreaPx: 5500,
+  maxAreaPx: 28000,
   borderColor: 'none',
 }
 
@@ -412,7 +412,7 @@ function scoreRoofPixel(
   const exg = (2 * g - r - b) / 255
 
   // Strong vegetation & shadow rejection
-  if (exg > 0.05 || (h >= 52 && h <= 172 && s > 0.16)) return { score: 0, roofType: null }
+  if (exg > 0.09 || (h >= 56 && h <= 170 && s > 0.20)) return { score: 0, roofType: null }
   if (v < 0.30) return { score: 0, roofType: null }
 
   // 1. TELHADO BRANCO / METÁLICO (high brightness, very low saturation)
@@ -422,7 +422,7 @@ function scoreRoofPixel(
 
   // 2. TELHADO CINZA / FIBROCIMENTO / LAJE (strictly neutral low-saturation gray — rejects brown/tan Cerrado soil!)
   const maxChannelDiff = Math.max(Math.abs(r - g), Math.abs(g - b), Math.abs(r - b))
-  if (v >= 0.42 && v <= 0.78 && s <= 0.14 && maxChannelDiff <= 22) {
+  if (v >= 0.36 && v <= 0.80 && s <= 0.17 && maxChannelDiff <= 28) {
     return { score: Math.min(1, 0.62 + (0.14 - s) * 1.4), roofType: 'cinza' }
   }
 
@@ -592,14 +592,25 @@ async function extractBuildingCandidates(
     if (roofScore[i] >= 0.56) mask[i] = 1
   }
 
-  const cleanMask = new Uint8Array(totalPx)
+  const opened = new Uint8Array(totalPx)
   for (let y = 1; y < targetH - 1; y++) {
     const row = y * targetW
     for (let x = 1; x < targetW - 1; x++) {
       const idx = row + x
       if (!mask[idx]) continue
       let n4 = mask[idx - 1] + mask[idx + 1] + mask[idx - targetW] + mask[idx + targetW]
-      if (n4 >= 2) cleanMask[idx] = 1
+      if (n4 >= 2) opened[idx] = 1
+    }
+  }
+  // 1-pass closing (dilate) merges two-slope large roofs split by ridge shadow
+  const cleanMask = new Uint8Array(opened)
+  for (let y = 1; y < targetH - 1; y++) {
+    const row = y * targetW
+    for (let x = 1; x < targetW - 1; x++) {
+      const idx = row + x
+      if (opened[idx]) continue
+      const n4 = opened[idx - 1] + opened[idx + 1] + opened[idx - targetW] + opened[idx + targetW]
+      if (n4 >= 3) cleanMask[idx] = 1
     }
   }
 
@@ -678,11 +689,11 @@ async function extractBuildingCandidates(
 
     // Strict Oriented Square/Rectangle Shape Filter (rejects amorphous clearings, dirt patches & trash!)
     const { rectangularity, aspect } = computeOrientedRectangleMetrics(xs, ys, meanX, meanY)
-    if (rectangularity < 0.50 || aspect > 3.2) continue
+    if (rectangularity < 0.42 || aspect > 3.6) continue
 
     // Check perimeter edge sharpness vs interior uniformity (rejects noisy trash piles & soft soil!)
     const avgBoundaryEdge = boundaryEdgeSum / Math.max(1, boundaryCount)
-    if (avgBoundaryEdge < 0.14) continue
+    if (avgBoundaryEdge < 0.10) continue
 
     const grayMean = graySum / area
     const grayStd = Math.sqrt(Math.max(0, graySqSum / area - grayMean * grayMean))
