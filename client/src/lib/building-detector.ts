@@ -1,19 +1,23 @@
 export type BorderMaskColor = 'none' | 'yellow' | 'red' | 'cyan'
 
 export interface DetectedBuilding {
-  cx: number // normalized 0..1
-  cy: number // normalized 0..1
+  cx: number // normalized 0..1 in image
+  cy: number // normalized 0..1 in image
+  relCx?: number // normalized 0..1 inside its own polygon (cancels camera pan/zoom!)
+  relCy?: number
   x: number
   y: number
   w: number
   h: number
   area: number
+  rectangularity: number // oriented bounding box fill ratio (0..1)
+  roofType: 'branco' | 'cinza' | 'laranja'
   confidence: number
   polygonIndex?: number // 1-based when border mask mode is active
 }
 
 export interface DrawnPolygonRegion {
-  index: number // 1-based
+  index: number // 1-based (stabilized across years)
   hull: Array<[number, number]>
   bbox: [number, number, number, number] // minX, minY, maxX, maxY
   cx: number // normalized 0..1
@@ -22,10 +26,11 @@ export interface DrawnPolygonRegion {
 }
 
 export interface DetectionOptions {
-  minConfidence: number // 0.45 .. 0.85 (default 0.58)
-  minAreaPx: number     // default 22 (at 900px analysis width)
+  minConfidence: number // 0.45 .. 0.85 (default 0.56)
+  minAreaPx: number     // default 16 (supports small roofs in multi-polygon wide prints)
   maxAreaPx: number     // default 5500
   borderColor?: BorderMaskColor
+  referencePolygons?: DrawnPolygonRegion[] // anchors polygon IDs across years
 }
 
 export interface ImageDetectionResult {
@@ -65,8 +70,8 @@ export interface ConfidenceProfileAnalysis {
 }
 
 export const DEFAULT_DETECTION_OPTIONS: DetectionOptions = {
-  minConfidence: 0.58,
-  minAreaPx: 22,
+  minConfidence: 0.56,
+  minAreaPx: 16,
   maxAreaPx: 5500,
   borderColor: 'none',
 }
@@ -113,9 +118,6 @@ function isBorderColorPixel(r: number, g: number, b: number, color: BorderMaskCo
   return false
 }
 
-/**
- * Andrew's monotone chain 2D Convex Hull algorithm.
- */
 function convexHull(points: Array<[number, number]>): Array<[number, number]> {
   if (points.length <= 3) return points
   const sorted = [...points].sort((a, b) => (a[0] === b[0] ? a[1] - b[1] : a[0] - b[0]))
@@ -154,14 +156,15 @@ function pointInPolygon(px: number, py: number, poly: Array<[number, number]>): 
 }
 
 /**
- * Detects one or more colored polygons (e.g., yellow or red Google Earth Pro borders)
- * directly from the RGB screenshot, bridging 1px anti-aliased line gaps via cluster merging + Convex Hull.
+ * Extracts drawn polygons and optionally aligns their IDs (Área 1..N) to referencePolygons
+ * from the first year so Área 5 and Área 6 never swap across years.
  */
 function extractDrawnPolygons(
   data: Uint8ClampedArray,
   targetW: number,
   targetH: number,
-  borderColor: BorderMaskColor
+  borderColor: BorderMaskColor,
+  referencePolygons?: DrawnPolygonRegion[]
 ): DrawnPolygonRegion[] {
   if (borderColor === 'none') return []
   const totalPx = targetW * targetH
@@ -174,7 +177,6 @@ function extractDrawnPolygons(
     }
   }
 
-  // Bridge small 2-3px gaps using 3x3 dilation (3 passes)
   let dil = new Uint8Array(border)
   for (let pass = 0; pass < 3; pass++) {
     const nxt = new Uint8Array(dil)
@@ -251,7 +253,6 @@ function extractDrawnPolygons(
     }
   }
 
-  // Merge overlapping or nearly-touching clusters (e.g., 1px line split across a bright roof)
   const pad = 16
   let merged = true
   while (merged) {
@@ -302,34 +303,72 @@ function extractDrawnPolygons(
       }
     })
     .filter((r) => r.areaPx >= 1000)
-    .sort((a, b) => a.cx + a.cy * 0.25 - (b.cx + b.cy * 0.25))
 
-  regions.forEach((r, idx) => {
-    r.index = idx + 1
-  })
+  // Stabilize polygon numbering against Year 1 reference polygons via nearest-centroid matching
+  if (referencePolygons && referencePolygons.length > 0) {
+    const usedRef = new Set<number>()
+    let nextExtra = referencePolygons.length + 1
+    // Compute pairs sorted by distance so closest matches lock first
+    const pairs: Array<{ rIdx: number; refIdx: number; dist: number }> = []
+    regions.forEach((reg, rIdx) => {
+      referencePolygons.forEach((ref, refIdx) => {
+        pairs.push({ rIdx, refIdx, dist: Math.hypot(reg.cx - ref.cx, reg.cy - ref.cy) })
+      })
+    })
+    pairs.sort((a, b) => a.dist - b.dist)
+    const assignedRegion = new Set<number>()
+    for (const pair of pairs) {
+      if (assignedRegion.has(pair.rIdx) || usedRef.has(pair.refIdx)) continue
+      if (pair.dist <= 0.18) {
+        regions[pair.rIdx].index = referencePolygons[pair.refIdx].index
+        assignedRegion.add(pair.rIdx)
+        usedRef.add(pair.refIdx)
+      }
+    }
+    regions.forEach((reg) => {
+      if (reg.index === 0) reg.index = nextExtra++
+    })
+    regions.sort((a, b) => a.index - b.index)
+  } else {
+    regions.sort((a, b) => a.cx + a.cy * 0.25 - (b.cx + b.cy * 0.25))
+    regions.forEach((r, idx) => {
+      r.index = idx + 1
+    })
+  }
+
   return regions
 }
 
-function computeChannelStretch(data: Uint8ClampedArray, totalPx: number) {
+function computeBoxStretch(
+  data: Uint8ClampedArray,
+  targetW: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number
+) {
   const histR = new Uint32Array(256)
   const histG = new Uint32Array(256)
   const histB = new Uint32Array(256)
   let validCount = 0
 
-  for (let i = 0; i < totalPx; i++) {
-    const p = i * 4
-    const r = data[p]
-    const g = data[p + 1]
-    const b = data[p + 2]
-    if (r < 12 && g < 12 && b < 12) continue
-    histR[r]++
-    histG[g]++
-    histB[b]++
-    validCount++
+  for (let y = y0; y <= y1; y++) {
+    const row = y * targetW
+    for (let x = x0; x <= x1; x++) {
+      const p = (row + x) * 4
+      const r = data[p]
+      const g = data[p + 1]
+      const b = data[p + 2]
+      if (r < 12 && g < 12 && b < 12) continue
+      histR[r]++
+      histG[g]++
+      histB[b]++
+      validCount++
+    }
   }
 
   const findBounds = (hist: Uint32Array): [number, number] => {
-    if (validCount === 0) return [0, 255]
+    if (validCount < 20) return [0, 255]
     const loTarget = validCount * 0.02
     const hiTarget = validCount * 0.98
     let acc = 0
@@ -350,7 +389,7 @@ function computeChannelStretch(data: Uint8ClampedArray, totalPx: number) {
         break
       }
     }
-    return [lo, Math.max(lo + 20, hi)]
+    return [lo, Math.max(lo + 24, hi)]
   }
 
   return {
@@ -360,11 +399,98 @@ function computeChannelStretch(data: Uint8ClampedArray, totalPx: number) {
   }
 }
 
+/**
+ * Classifies a normalized RGB pixel strictly as Branco, Cinza (fibrocimento/laje), or Laranja (cerâmica),
+ * aggressively rejecting green vegetation, brownish/yellowish bare soil clearings, and dark asphalt.
+ */
+function scoreRoofPixel(
+  r: number,
+  g: number,
+  b: number
+): { score: number; roofType: 'branco' | 'cinza' | 'laranja' | null } {
+  const [h, s, v] = rgbToHsv(r, g, b)
+  const exg = (2 * g - r - b) / 255
+
+  // Strong vegetation & shadow rejection
+  if (exg > 0.05 || (h >= 52 && h <= 172 && s > 0.16)) return { score: 0, roofType: null }
+  if (v < 0.30) return { score: 0, roofType: null }
+
+  // 1. TELHADO BRANCO / METÁLICO (high brightness, very low saturation)
+  if (v >= 0.70 && s <= 0.16) {
+    return { score: Math.min(1, 0.76 + (v - 0.70) * 0.8), roofType: 'branco' }
+  }
+
+  // 2. TELHADO CINZA / FIBROCIMENTO / LAJE (strictly neutral low-saturation gray — rejects brown/tan Cerrado soil!)
+  const maxChannelDiff = Math.max(Math.abs(r - g), Math.abs(g - b), Math.abs(r - b))
+  if (v >= 0.42 && v <= 0.78 && s <= 0.14 && maxChannelDiff <= 22) {
+    return { score: Math.min(1, 0.62 + (0.14 - s) * 1.4), roofType: 'cinza' }
+  }
+
+  // 3. TELHADO LARANJA / CERÂMICA (distinct warm terracotta orange, NOT dull brownish dirt!)
+  // Real ceramic roofs in Brasília have Hue 8..27°, S 0.28..0.78, V 0.42..0.88, and strong R-G & G-B separation
+  if (h >= 7 && h <= 27 && s >= 0.28 && s <= 0.78 && v >= 0.42 && v <= 0.88 && r - g >= 18 && g - b >= 10) {
+    return { score: Math.min(1, 0.64 + ((r - g) / 255) * 0.48), roofType: 'laranja' }
+  }
+
+  return { score: 0, roofType: null }
+}
+
+/**
+ * Computes Oriented Bounding Box (OBB) rectangularity & aspect ratio using 2nd-order central moments,
+ * so rotated square/rectangular houses score high (>=0.56) while amorphous soil clearings/trash fail!
+ */
+function computeOrientedRectangleMetrics(
+  xs: number[],
+  ys: number[],
+  meanX: number,
+  meanY: number
+): { rectangularity: number; aspect: number } {
+  const n = xs.length
+  if (n < 4) return { rectangularity: 0, aspect: 99 }
+
+  let mu20 = 0
+  let mu02 = 0
+  let mu11 = 0
+  for (let i = 0; i < n; i++) {
+    const dx = xs[i] - meanX
+    const dy = ys[i] - meanY
+    mu20 += dx * dx
+    mu02 += dy * dy
+    mu11 += dx * dy
+  }
+
+  const theta = 0.5 * Math.atan2(2 * mu11, mu20 - mu02)
+  const cosT = Math.cos(theta)
+  const sinT = Math.sin(theta)
+
+  let minU = Infinity
+  let maxU = -Infinity
+  let minV = Infinity
+  let maxV = -Infinity
+  for (let i = 0; i < n; i++) {
+    const dx = xs[i] - meanX
+    const dy = ys[i] - meanY
+    const u = dx * cosT + dy * sinT
+    const v = -dx * sinT + dy * cosT
+    if (u < minU) minU = u
+    if (u > maxU) maxU = u
+    if (v < minV) minV = v
+    if (v > maxV) maxV = v
+  }
+
+  const obbW = maxU - minU + 1
+  const obbH = maxV - minV + 1
+  const rectangularity = n / Math.max(1, obbW * obbH)
+  const aspect = Math.max(obbW, obbH) / Math.max(1, Math.min(obbW, obbH))
+  return { rectangularity, aspect }
+}
+
 async function extractBuildingCandidates(
   dataUrl: string,
   minAreaPx: number,
   maxAreaPx: number,
-  borderColor: BorderMaskColor = 'none'
+  borderColor: BorderMaskColor = 'none',
+  referencePolygons?: DrawnPolygonRegion[]
 ): Promise<{
   img: HTMLImageElement
   targetW: number
@@ -373,7 +499,7 @@ async function extractBuildingCandidates(
   candidates: DetectedBuilding[]
 }> {
   const img = await loadImage(dataUrl)
-  const targetW = Math.min(900, img.naturalWidth || img.width || 900)
+  const targetW = Math.min(960, img.naturalWidth || img.width || 960)
   const scale = targetW / (img.naturalWidth || img.width || targetW)
   const targetH = Math.max(100, Math.round((img.naturalHeight || img.height || 600) * scale))
 
@@ -388,14 +514,20 @@ async function extractBuildingCandidates(
   const data = imgData.data
   const totalPx = targetW * targetH
 
-  const polygons = extractDrawnPolygons(data, targetW, targetH, borderColor)
+  const polygons = extractDrawnPolygons(data, targetW, targetH, borderColor, referencePolygons)
 
-  const stretch = computeChannelStretch(data, totalPx)
+  // Precompute global stretch AND local per-polygon stretches (fixes dry-season 2026 under-detection!)
+  const globalStretch = computeBoxStretch(data, targetW, 0, 0, targetW - 1, targetH - 1)
+  const polyStretches = polygons.map((poly) =>
+    computeBoxStretch(data, targetW, poly.bbox[0], poly.bbox[1], poly.bbox[2], poly.bbox[3])
+  )
+
   const norm = (val: number, [lo, hi]: [number, number]) =>
     Math.max(0, Math.min(255, ((val - lo) / (hi - lo)) * 255))
 
   const gray = new Float32Array(totalPx)
   const roofScore = new Float32Array(totalPx)
+  const roofKind = new Uint8Array(totalPx) // 1=branco, 2=cinza, 3=laranja
 
   for (let i = 0; i < totalPx; i++) {
     const p = i * 4
@@ -404,37 +536,40 @@ async function extractBuildingCandidates(
     const b0 = data[p + 2]
 
     if (r0 < 14 && g0 < 14 && b0 < 14) continue
-    // Exclude drawn border / pushpin pixels so pins aren't counted as buildings
     if (borderColor !== 'none' && isBorderColorPixel(r0, g0, b0, borderColor)) continue
 
     const y = Math.floor(i / targetW)
-    if (y < targetH * 0.03 || y > targetH * 0.94) continue
+    const x = i - y * targetW
+    if (y < targetH * 0.02 || y > targetH * 0.96) continue
+
+    // Use local polygon stretch when inside a masked polygon
+    let stretch = globalStretch
+    if (polygons.length > 0) {
+      let insideAny = false
+      for (let k = 0; k < polygons.length; k++) {
+        const bb = polygons[k].bbox
+        if (x >= bb[0] && x <= bb[2] && y >= bb[1] && y <= bb[3]) {
+          stretch = polyStretches[k]
+          insideAny = true
+          break
+        }
+      }
+      if (!insideAny) continue
+    }
 
     const r = norm(r0, stretch.r)
     const g = norm(g0, stretch.g)
     const b = norm(b0, stretch.b)
     gray[i] = 0.299 * r + 0.587 * g + 0.114 * b
 
-    const [h, s, v] = rgbToHsv(r, g, b)
-    const exg = (2 * g - r - b) / 255
-
-    if (exg > 0.07 || (h >= 58 && h <= 168 && s > 0.20)) continue
-    if (v < 0.26) continue
-
-    let score = 0
-    if (v > 0.62 && s < 0.25) {
-      score = 0.72 + (v - 0.62) * 0.65
-    } else if (v >= 0.42 && v <= 0.74 && s < 0.20) {
-      score = 0.56 + (0.20 - s) * 1.05
-    } else if ((h <= 36 || h >= 342) && s >= 0.20 && s <= 0.70 && v >= 0.36 && v <= 0.88) {
-      score = 0.62 + ((r - g) / 255) * 0.42
-    } else if (h >= 185 && h <= 235 && s >= 0.30 && v >= 0.42) {
-      score = 0.58
+    const scored = scoreRoofPixel(r, g, b)
+    if (scored.score > 0 && scored.roofType) {
+      roofScore[i] = scored.score
+      roofKind[i] = scored.roofType === 'branco' ? 1 : scored.roofType === 'cinza' ? 2 : 3
     }
-
-    roofScore[i] = Math.min(1, score)
   }
 
+  // Sobel edge magnitude
   const edge = new Float32Array(totalPx)
   for (let y = 1; y < targetH - 1; y++) {
     const row = y * targetW
@@ -447,29 +582,14 @@ async function extractBuildingCandidates(
       const gy =
         -gray[idx - targetW - 1] - 2 * gray[idx - targetW] - gray[idx - targetW + 1] +
         gray[idx + targetW - 1] + 2 * gray[idx + targetW] + gray[idx + targetW + 1]
-      edge[idx] = Math.min(1, Math.hypot(gx, gy) / 400)
+      edge[idx] = Math.min(1, Math.hypot(gx, gy) / 380)
     }
   }
 
+  // Binary roof mask + light 3x3 opening (preserves small 10-20px roofs while removing 1-2px speckles)
   const mask = new Uint8Array(totalPx)
   for (let i = 0; i < totalPx; i++) {
-    if (roofScore[i] >= 0.50) mask[i] = 1
-  }
-
-  const eroded = new Uint8Array(totalPx)
-  for (let y = 1; y < targetH - 1; y++) {
-    const row = y * targetW
-    for (let x = 1; x < targetW - 1; x++) {
-      const idx = row + x
-      if (!mask[idx]) continue
-      let neighbors = 0
-      for (let dy = -1; dy <= 1; dy++) {
-        for (let dx = -1; dx <= 1; dx++) {
-          neighbors += mask[idx + dy * targetW + dx]
-        }
-      }
-      if (neighbors >= 5) eroded[idx] = 1
-    }
+    if (roofScore[i] >= 0.56) mask[i] = 1
   }
 
   const cleanMask = new Uint8Array(totalPx)
@@ -477,12 +597,9 @@ async function extractBuildingCandidates(
     const row = y * targetW
     for (let x = 1; x < targetW - 1; x++) {
       const idx = row + x
-      if (!eroded[idx]) continue
-      for (let dy = -1; dy <= 1; dy++) {
-        for (let dx = -1; dx <= 1; dx++) {
-          cleanMask[idx + dy * targetW + dx] = 1
-        }
-      }
+      if (!mask[idx]) continue
+      let n4 = mask[idx - 1] + mask[idx + 1] + mask[idx - targetW] + mask[idx + targetW]
+      if (n4 >= 2) cleanMask[idx] = 1
     }
   }
 
@@ -498,87 +615,122 @@ async function extractBuildingCandidates(
     queue[tail++] = start
     visited[start] = 1
 
+    const xs: number[] = []
+    const ys: number[] = []
     let minX = targetW
     let minY = targetH
     let maxX = 0
     let maxY = 0
-    let area = 0
     let scoreSum = 0
-    let edgeSum = 0
-    let sumX = 0
-    let sumY = 0
+    let boundaryEdgeSum = 0
+    let boundaryCount = 0
+    let graySum = 0
+    let graySqSum = 0
+    let cBranco = 0
+    let cCinza = 0
+    let cLaranja = 0
 
     while (head < tail) {
       const cur = queue[head++]
       const cy = Math.floor(cur / targetW)
       const cx = cur - cy * targetW
 
-      area++
-      sumX += cx
-      sumY += cy
+      xs.push(cx)
+      ys.push(cy)
       scoreSum += roofScore[cur]
-      edgeSum += edge[cur]
+      graySum += gray[cur]
+      graySqSum += gray[cur] * gray[cur]
+      if (roofKind[cur] === 1) cBranco++
+      else if (roofKind[cur] === 2) cCinza++
+      else if (roofKind[cur] === 3) cLaranja++
 
       if (cx < minX) minX = cx
       if (cx > maxX) maxX = cx
       if (cy < minY) minY = cy
       if (cy > maxY) maxY = cy
 
-      if (cx > 0 && cleanMask[cur - 1] && !visited[cur - 1]) {
-        visited[cur - 1] = 1
-        queue[tail++] = cur - 1
+      let isBoundary = false
+      const neighbors = [
+        cx > 0 ? cur - 1 : -1,
+        cx < targetW - 1 ? cur + 1 : -1,
+        cy > 0 ? cur - targetW : -1,
+        cy < targetH - 1 ? cur + targetW : -1,
+      ]
+      for (const ni of neighbors) {
+        if (ni === -1 || !cleanMask[ni]) {
+          isBoundary = true
+        } else if (!visited[ni]) {
+          visited[ni] = 1
+          queue[tail++] = ni
+        }
       }
-      if (cx < targetW - 1 && cleanMask[cur + 1] && !visited[cur + 1]) {
-        visited[cur + 1] = 1
-        queue[tail++] = cur + 1
-      }
-      if (cy > 0 && cleanMask[cur - targetW] && !visited[cur - targetW]) {
-        visited[cur - targetW] = 1
-        queue[tail++] = cur - targetW
-      }
-      if (cy < targetH - 1 && cleanMask[cur + targetW] && !visited[cur + targetW]) {
-        visited[cur + targetW] = 1
-        queue[tail++] = cur + targetW
+      if (isBoundary) {
+        boundaryEdgeSum += edge[cur]
+        boundaryCount++
       }
     }
 
+    const area = xs.length
     if (area < minAreaPx || area > maxAreaPx) continue
 
-    const bw = maxX - minX + 1
-    const bh = maxY - minY + 1
-    const bboxArea = bw * bh
-    const fillRatio = area / bboxArea
-    const aspect = Math.max(bw, bh) / Math.max(1, Math.min(bw, bh))
-    if (aspect > 4.2 || fillRatio < 0.28) continue
+    const meanX = xs.reduce((a, b) => a + b, 0) / area
+    const meanY = ys.reduce((a, b) => a + b, 0) / area
 
-    const centerX = sumX / area
-    const centerY = sumY / area
+    // Strict Oriented Square/Rectangle Shape Filter (rejects amorphous clearings, dirt patches & trash!)
+    const { rectangularity, aspect } = computeOrientedRectangleMetrics(xs, ys, meanX, meanY)
+    if (rectangularity < 0.50 || aspect > 3.2) continue
 
-    // If colored polygon masks were found, strictly keep ONLY buildings inside one of the drawn polygons!
+    // Check perimeter edge sharpness vs interior uniformity (rejects noisy trash piles & soft soil!)
+    const avgBoundaryEdge = boundaryEdgeSum / Math.max(1, boundaryCount)
+    if (avgBoundaryEdge < 0.14) continue
+
+    const grayMean = graySum / area
+    const grayStd = Math.sqrt(Math.max(0, graySqSum / area - grayMean * grayMean))
+    // High interior luminance scatter = trash pile / mixed rubble
+    const uniformityBonus = Math.max(0, Math.min(1, 1 - (grayStd - 18) / 48))
+
+    // Polygon mask containment + polygon-relative normalized coordinates
     let polyIdx: number | undefined
+    let relCx: number | undefined
+    let relCy: number | undefined
     if (polygons.length > 0) {
-      const hitPoly = polygons.find((poly) => pointInPolygon(centerX, centerY, poly.hull))
+      const hitPoly = polygons.find((poly) => pointInPolygon(meanX, meanY, poly.hull))
       if (!hitPoly) continue
       polyIdx = hitPoly.index
+      const pw = Math.max(1, hitPoly.bbox[2] - hitPoly.bbox[0])
+      const ph = Math.max(1, hitPoly.bbox[3] - hitPoly.bbox[1])
+      relCx = (meanX - hitPoly.bbox[0]) / pw
+      relCy = (meanY - hitPoly.bbox[1]) / ph
     }
 
     const avgSpectral = scoreSum / area
-    const avgEdge = edgeSum / area
-    const rectBonus = Math.min(1, fillRatio / 0.72)
-    const edgeBonus = Math.min(1, avgEdge * 2.5)
+    const rectScore = Math.min(1, (rectangularity - 0.35) / 0.50)
+    const edgeScore = Math.min(1, avgBoundaryEdge * 2.2)
+
     const confidence = Math.min(
       0.98,
-      Math.max(0.38, 0.48 * avgSpectral + 0.28 * rectBonus + 0.24 * edgeBonus)
+      Math.max(0.40, 0.36 * avgSpectral + 0.30 * rectScore + 0.22 * edgeScore + 0.12 * uniformityBonus)
     )
 
+    const roofType: 'branco' | 'cinza' | 'laranja' =
+      cLaranja >= cBranco && cLaranja >= cCinza
+        ? 'laranja'
+        : cBranco >= cCinza
+        ? 'branco'
+        : 'cinza'
+
     candidates.push({
-      cx: centerX / targetW,
-      cy: centerY / targetH,
+      cx: meanX / targetW,
+      cy: meanY / targetH,
+      relCx,
+      relCy,
       x: minX,
       y: minY,
-      w: bw,
-      h: bh,
+      w: maxX - minX + 1,
+      h: maxY - minY + 1,
       area,
+      rectangularity,
+      roofType,
       confidence,
       polygonIndex: polyIdx,
     })
@@ -594,15 +746,18 @@ export async function analyzeConfidenceProfile(
   borderColor: BorderMaskColor = 'none'
 ): Promise<ConfidenceProfileAnalysis> {
   const perImageAll: DetectedBuilding[][] = []
+  let refPolys: DrawnPolygonRegion[] | undefined
   let maxPolys = 0
 
   for (const item of images) {
     const { candidates, polygons } = await extractBuildingCandidates(
       item.dataUrl,
-      10,
+      8,
       maxAreaPx,
-      borderColor
+      borderColor,
+      refPolys
     )
+    if (!refPolys && polygons.length > 0) refPolys = polygons
     perImageAll.push(candidates)
     if (polygons.length > maxPolys) maxPolys = polygons.length
   }
@@ -632,7 +787,7 @@ export async function analyzeConfidenceProfile(
   let bestRank = -Infinity
   for (const pt of viable) {
     const countPenalty = pt.avgCount > 220 ? -25 : 10
-    const midRangeBonus = pt.threshold >= 0.54 && pt.threshold <= 0.66 ? 15 : 0
+    const midRangeBonus = pt.threshold >= 0.52 && pt.threshold <= 0.66 ? 15 : 0
     const rank = pt.stabilityScore + countPenalty + midRangeBonus
     if (rank > bestRank) {
       bestRank = rank
@@ -640,7 +795,7 @@ export async function analyzeConfidenceProfile(
     }
   }
 
-  const areaSteps = [12, 18, 24, 32, 44, 60]
+  const areaSteps = [8, 12, 16, 22, 32, 48]
   const areaDistribution: AreaPreviewPoint[] = areaSteps.map((minArea) => ({
     minAreaPx: minArea,
     ...calcStats(
@@ -651,10 +806,10 @@ export async function analyzeConfidenceProfile(
   }))
 
   const viableArea = areaDistribution.filter((a) => a.avgCount >= 1)
-  let bestArea = viableArea[0] || areaDistribution[1]
+  let bestArea = viableArea[0] || areaDistribution[2]
   let bestAreaRank = -Infinity
   for (const pt of viableArea) {
-    const midBonus = pt.minAreaPx >= 18 && pt.minAreaPx <= 32 ? 12 : 0
+    const midBonus = pt.minAreaPx >= 12 && pt.minAreaPx <= 24 ? 12 : 0
     const rank = pt.stabilityScore + midBonus
     if (rank > bestAreaRank) {
       bestAreaRank = rank
@@ -663,21 +818,21 @@ export async function analyzeConfidenceProfile(
   }
 
   const sortedScores = [...allScores].sort((a, b) => a - b)
-  const p45 = sortedScores[Math.floor(sortedScores.length * 0.45)] ?? 0.54
-  const p80 = sortedScores[Math.floor(sortedScores.length * 0.80)] ?? 0.66
-  const recMin = Number(Math.max(0.46, Math.min(best.threshold - 0.04, p45)).toFixed(2))
-  const recMax = Number(Math.min(0.76, Math.max(best.threshold + 0.04, p80)).toFixed(2))
+  const p40 = sortedScores[Math.floor(sortedScores.length * 0.40)] ?? 0.52
+  const p78 = sortedScores[Math.floor(sortedScores.length * 0.78)] ?? 0.66
+  const recMin = Number(Math.max(0.46, Math.min(best.threshold - 0.04, p40)).toFixed(2))
+  const recMax = Number(Math.min(0.76, Math.max(best.threshold + 0.04, p78)).toFixed(2))
 
   const maskNote =
     borderColor !== 'none'
       ? maxPolys > 0
-        ? `Máscara ativa (${maxPolys} polígono(s) isolado(s)). `
-        : `Nenhuma borda fechada encontrada na cor selecionada (usando imagem inteira). `
+        ? `Máscara local ativa (${maxPolys} polígono(s)). `
+        : `Nenhuma borda encontrada na cor selecionada (usando imagem inteira). `
       : ''
 
   const summary =
     allScores.length === 0
-      ? `${maskNote}Nenhum candidato encontrado. Tente diminuir o Tamanho Mínimo ou mudar a cor da borda.`
+      ? `${maskNote}Nenhum telhado retangular (branco/cinza/laranja) encontrado. Tente diminuir o Tamanho Mínimo.`
       : `${maskNote}Faixa ideal: confiança ${recMin.toFixed(2)}–${recMax.toFixed(2)} (sugerido ${best.threshold.toFixed(2)}) e tamanho mínimo ${bestArea.minAreaPx} px² (~${best.avgCount} edificações/ano).`
 
   return {
@@ -702,7 +857,7 @@ export async function renderAnnotatedDetectionImage(
   polygons: DrawnPolygonRegion[] = []
 ): Promise<string> {
   const img = await loadImage(dataUrl)
-  const targetW = Math.min(900, img.naturalWidth || img.width || 900)
+  const targetW = Math.min(960, img.naturalWidth || img.width || 960)
   const scale = targetW / (img.naturalWidth || img.width || targetW)
   const targetH = Math.max(100, Math.round((img.naturalHeight || img.height || 600) * scale))
 
@@ -714,7 +869,6 @@ export async function renderAnnotatedDetectionImage(
 
   ctx.drawImage(img, 0, 0, targetW, targetH)
 
-  // Draw detected polygon masks + per-polygon count badges
   for (const poly of polygons) {
     if (poly.hull.length < 3) continue
     ctx.save()
@@ -722,7 +876,7 @@ export async function renderAnnotatedDetectionImage(
     ctx.moveTo(poly.hull[0][0], poly.hull[0][1])
     for (let i = 1; i < poly.hull.length; i++) ctx.lineTo(poly.hull[i][0], poly.hull[i][1])
     ctx.closePath()
-    ctx.fillStyle = 'rgba(34, 211, 238, 0.12)'
+    ctx.fillStyle = 'rgba(34, 211, 238, 0.11)'
     ctx.fill()
     ctx.lineWidth = 2.4
     ctx.strokeStyle = '#22D3EE'
@@ -788,7 +942,8 @@ export async function detectBuildingsInImage(
     dataUrl,
     options.minAreaPx,
     options.maxAreaPx,
-    options.borderColor || 'none'
+    options.borderColor || 'none',
+    options.referencePolygons
   )
   const filtered = candidates.filter((b) => b.confidence >= options.minConfidence)
   const perPolygonCounts = polygons.map((poly) => ({
@@ -821,9 +976,46 @@ export interface TemporalCountRow {
   total: number
 }
 
+/**
+ * Estimates median global (dx, dy) camera shift between two non-georeferenced PNGs
+ * using nearest-neighbor building centroid displacements, eliminating false removals!
+ */
+function estimateGlobalShift(
+  prev: DetectedBuilding[],
+  curr: DetectedBuilding[]
+): { dx: number; dy: number } {
+  if (prev.length === 0 || curr.length === 0) return { dx: 0, dy: 0 }
+  const dxs: number[] = []
+  const dys: number[] = []
+  for (const bC of curr) {
+    let bestD = 0.08
+    let bestP: DetectedBuilding | null = null
+    for (const bP of prev) {
+      const d = Math.hypot(bC.cx - bP.cx, bC.cy - bP.cy)
+      if (d < bestD) {
+        bestD = d
+        bestP = bP
+      }
+    }
+    if (bestP) {
+      dxs.push(bC.cx - bestP.cx)
+      dys.push(bC.cy - bestP.cy)
+    }
+  }
+  if (dxs.length < 3) return { dx: 0, dy: 0 }
+  dxs.sort((a, b) => a - b)
+  dys.sort((a, b) => a - b)
+  const mid = Math.floor(dxs.length / 2)
+  return { dx: dxs[mid], dy: dys[mid] }
+}
+
+/**
+ * Temporal matching with:
+ * - Polygon-relative coordinate matching when polygons are active (immune to camera pan/zoom!)
+ * - Global translation shift estimation when in full-image mode (eliminates false removals!)
+ */
 export function computeTemporalChanges(
-  yearlyDetections: Array<{ year: number; buildings: DetectedBuilding[] }>,
-  matchRadiusNormalized = 0.022
+  yearlyDetections: Array<{ year: number; buildings: DetectedBuilding[] }>
 ): TemporalCountRow[] {
   const sorted = [...yearlyDetections].sort((a, b) => a.year - b.year)
   const rows: TemporalCountRow[] = []
@@ -841,28 +1033,37 @@ export function computeTemporalChanges(
     }
 
     const prev = sorted[i - 1]
-    const matchedPrev = new Set<number>()
-    let matchedCurrCount = 0
+    const usePolyRelative =
+      curr.buildings.some((b) => typeof b.relCx === 'number') &&
+      prev.buildings.some((b) => typeof b.relCx === 'number')
 
-    for (const bCurr of curr.buildings) {
-      let bestIdx = -1
-      let bestDist = matchRadiusNormalized
-      for (let j = 0; j < prev.buildings.length; j++) {
-        if (matchedPrev.has(j)) continue
-        const bPrev = prev.buildings[j]
-        const dist = Math.hypot(bCurr.cx - bPrev.cx, bCurr.cy - bPrev.cy)
-        if (dist <= bestDist) {
-          bestDist = dist
-          bestIdx = j
+    const shift = usePolyRelative ? { dx: 0, dy: 0 } : estimateGlobalShift(prev.buildings, curr.buildings)
+    const matchRadius = usePolyRelative ? 0.14 : 0.036
+
+    // Optimal greedy matching sorted by shortest distance
+    const candidatePairs: Array<{ cIdx: number; pIdx: number; dist: number }> = []
+    curr.buildings.forEach((bC, cIdx) => {
+      prev.buildings.forEach((bP, pIdx) => {
+        if (usePolyRelative && bC.polygonIndex !== bP.polygonIndex) return
+        const dist = usePolyRelative
+          ? Math.hypot((bC.relCx ?? 0) - (bP.relCx ?? 0), (bC.relCy ?? 0) - (bP.relCy ?? 0))
+          : Math.hypot(bC.cx - shift.dx - bP.cx, bC.cy - shift.dy - bP.cy)
+        if (dist <= matchRadius) {
+          candidatePairs.push({ cIdx, pIdx, dist })
         }
-      }
-      if (bestIdx !== -1) {
-        matchedPrev.add(bestIdx)
-        matchedCurrCount++
-      }
+      })
+    })
+    candidatePairs.sort((a, b) => a.dist - b.dist)
+
+    const matchedCurr = new Set<number>()
+    const matchedPrev = new Set<number>()
+    for (const pair of candidatePairs) {
+      if (matchedCurr.has(pair.cIdx) || matchedPrev.has(pair.pIdx)) continue
+      matchedCurr.add(pair.cIdx)
+      matchedPrev.add(pair.pIdx)
     }
 
-    const added = Math.max(0, curr.buildings.length - matchedCurrCount)
+    const added = Math.max(0, curr.buildings.length - matchedCurr.size)
     const removed = Math.max(0, prev.buildings.length - matchedPrev.size)
 
     rows.push({
