@@ -516,7 +516,7 @@ export async function runSpatialInterference(
   const geom = geojsonToArcGISGeometry(feature)
   const results: InterferenceResult[] = []
   const layers = runtime.operationalLayers
-  const concurrency = 6
+  const concurrency = 8
   let cursor = 0
   let failedLayers = 0
 
@@ -550,7 +550,7 @@ export async function runSpatialInterference(
             legendLabel,
             featureCount: res.features.length,
             source: `Monitora-DF / ${item.groupTitle}`,
-            selected: true,
+            selected: !item.title.toLowerCase().includes('regiões administrativas') && !item.title.toLowerCase().includes('regioes administrativas'),
             mapImageDataUrl: '',
           })
         }
@@ -594,7 +594,7 @@ function nextFrames(count = 2): Promise<void> {
 
 async function waitForLayerRender(view: MapView, layer: FeatureLayer | null) {
   // Give ArcGIS WebGL pipeline time to kick off tile/feature refresh before checking .updating
-  await new Promise((r) => setTimeout(r, 480))
+  await new Promise((r) => setTimeout(r, 300))
   try {
     if (layer) {
       if (!layer.loaded) await layer.load()
@@ -613,7 +613,7 @@ async function waitForLayerRender(view: MapView, layer: FeatureLayer | null) {
     // fallback
   }
   await nextFrames(3)
-  await new Promise((r) => setTimeout(r, 320))
+  await new Promise((r) => setTimeout(r, 100))
 }
 
 /**
@@ -727,7 +727,7 @@ export async function captureNativeLayerMaps(
 
   try {
     await showFeatureOnArcGISView(runtime, item.feature)
-    await new Promise((r) => setTimeout(r, 350))
+    await new Promise((r) => setTimeout(r, 200))
 
     // 1. MAPA 1: SITUAÇÃO
     hideAllOperational()
@@ -748,21 +748,31 @@ export async function captureNativeLayerMaps(
       const target = operationalLayers.find((op) => op.id === inf.layerId)
       if (!target) continue
 
+      const prevLabelsVisible = target.layer.labelsVisible
       try {
         hideAllOperational()
         target.parents.forEach((p) => {
           p.visible = true
         })
+        // Temporarily disable vector labels during screenshot to prevent ArcGIS 4.33 WebGL 'vertexStart' crash
+        target.layer.labelsVisible = false
         target.layer.visible = true
 
         onProgress?.(`UGM ${item.ugmNumber} • Mapa ${idx + 2}/${orderedSelected.length + 1}: ${inf.layerName}...`)
         await waitForLayerRender(view, target.layer)
         const shot = await view.takeScreenshot({ format: 'jpg', quality: 86, width: 1080, height: 660 })
         layerImages[inf.id] = await compositeLegendCard(shot.dataUrl, inf)
-        // Brief cooldown to keep WebGL memory stable on large batches
-        await new Promise((r) => setTimeout(r, 150))
+        await new Promise((r) => setTimeout(r, 180))
       } catch (err) {
         onLog?.(`Aviso: falha ao capturar "${inf.layerName}" no UGM ${item.ugmNumber}: ${err instanceof Error ? err.message : String(err)}`)
+        // Immediately hide problematic layer and recover viewport so WebGL never stays blank
+        target.layer.visible = false
+        await new Promise((r) => setTimeout(r, 300))
+        if (situationMapDataUrl) {
+          layerImages[inf.id] = await compositeLegendCard(situationMapDataUrl, inf)
+        }
+      } finally {
+        target.layer.labelsVisible = prevLabelsVisible
       }
     }
 

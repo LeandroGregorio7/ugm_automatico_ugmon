@@ -230,6 +230,7 @@ export async function buildDocxBlob(item: UgmQueueItem, logoUrl: string): Promis
   const fundList = item.interferences.filter((i) => i.group === 'fundiaria' && i.selected)
   const urbList = item.interferences.filter((i) => i.group === 'urbanistica' && i.selected)
   const ambList = item.interferences.filter((i) => i.group === 'ambiental' && i.selected)
+  const otherList = item.interferences.filter((i) => i.group === 'outras' && i.selected)
   const selectedAll = sortInterferencesOfficial(item.interferences.filter((i) => i.selected))
 
   const occRowsXml = item.occupancy
@@ -287,6 +288,7 @@ export async function buildDocxBlob(item: UgmQueueItem, logoUrl: string): Promis
           ${(urbList.length ? urbList : [{ findingText: 'Sem interferência selecionada.' }]).map((i) => p(`• ${i.findingText}`, { size: 15, spaceAfter: 20 })).join('')}
           ${p('SITUAÇÃO AMBIENTAL:', { bold: true, size: 16, color: '0F3D5E', spaceAfter: 20 })}
           ${(ambList.length ? ambList : [{ findingText: 'Sem interferência selecionada.' }]).map((i) => p(`• ${i.findingText}`, { size: 15, spaceAfter: 20 })).join('')}
+          ${otherList.length ? p('OUTRAS CAMADAS:', { bold: true, size: 16, color: '0F3D5E', spaceAfter: 20 }) + otherList.map((i) => p(`• ${i.findingText}`, { size: 15, spaceAfter: 20 })).join('') : ''}
           ${p('PERFIL DA OCUPAÇÃO (Google Earth Pro):', { bold: true, size: 16, color: '0F3D5E', spaceAfter: 25 })}
           <w:tbl>
             <w:tblPr><w:tblW w:w="6300" w:type="dxa"/>${tblBorders}</w:tblPr>
@@ -364,6 +366,7 @@ export async function buildDocxBlob(item: UgmQueueItem, logoUrl: string): Promis
         <w:tc><w:tcPr><w:tcW w:w="3200" w:type="dxa"/><w:shd w:val="clear" w:fill="E8F1F8"/></w:tcPr>${p('Situação Ambiental', { bold: true, size: 16, color: '0F3D5E', spaceAfter: 0 })}</w:tc>
         <w:tc><w:tcPr><w:tcW w:w="12000" w:type="dxa"/></w:tcPr>${(ambList.length ? ambList : [{ findingText: 'Sem interferência selecionada.' }]).map((i) => p(`• ${i.findingText}`, { size: 15, spaceAfter: 15 })).join('')}</w:tc>
       </w:tr>
+      ${otherList.length ? `<w:tr><w:tc><w:tcPr><w:tcW w:w="3200" w:type="dxa"/><w:shd w:val="clear" w:fill="E8F1F8"/></w:tcPr>${p('Outras Camadas', { bold: true, size: 16, color: '0F3D5E', spaceAfter: 0 })}</w:tc><w:tc><w:tcPr><w:tcW w:w="12000" w:type="dxa"/></w:tcPr>${otherList.map((i) => p(`• ${i.findingText}`, { size: 15, spaceAfter: 15 })).join('')}</w:tc></w:tr>` : ''}
     </w:tbl>
   `
 
@@ -509,10 +512,12 @@ export async function buildPdfBlob(item: UgmQueueItem, logoUrl: string): Promise
 
   const rightW = pageW - m - splitX - 6
   let ry = m + 31
+  const otherSelected = item.interferences.filter((i) => i.group === 'outras' && i.selected)
   const sections = [
     { title: 'SITUAÇÃO FUNDIÁRIA:', list: item.interferences.filter((i) => i.group === 'fundiaria' && i.selected) },
     { title: 'SITUAÇÃO URBANÍSTICA:', list: item.interferences.filter((i) => i.group === 'urbanistica' && i.selected) },
     { title: 'SITUAÇÃO AMBIENTAL:', list: item.interferences.filter((i) => i.group === 'ambiental' && i.selected) },
+    ...(otherSelected.length > 0 ? [{ title: 'OUTRAS CAMADAS:', list: otherSelected }] : []),
   ]
 
   for (const sec of sections) {
