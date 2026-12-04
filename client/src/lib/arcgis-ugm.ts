@@ -594,25 +594,26 @@ function nextFrames(count = 2): Promise<void> {
 
 async function waitForLayerRender(view: MapView, layer: FeatureLayer | null) {
   // Give ArcGIS WebGL pipeline time to kick off tile/feature refresh before checking .updating
-  await new Promise((r) => setTimeout(r, 420))
+  await new Promise((r) => setTimeout(r, 480))
   try {
     if (layer) {
+      if (!layer.loaded) await layer.load()
       const lv = await view.whenLayerView(layer)
       await Promise.race([
         reactiveUtils.whenOnce(() => !lv.updating && !view.updating),
-        new Promise((r) => setTimeout(r, 6500)),
+        new Promise((r) => setTimeout(r, 7000)),
       ])
     } else {
       await Promise.race([
         reactiveUtils.whenOnce(() => !view.updating),
-        new Promise((r) => setTimeout(r, 5000)),
+        new Promise((r) => setTimeout(r, 6000)),
       ])
     }
   } catch {
     // fallback
   }
   await nextFrames(3)
-  await new Promise((r) => setTimeout(r, 300))
+  await new Promise((r) => setTimeout(r, 320))
 }
 
 /**
