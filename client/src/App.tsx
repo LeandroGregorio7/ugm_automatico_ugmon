@@ -86,6 +86,7 @@ export default function App() {
   const mapContainerRef = useRef<HTMLDivElement | null>(null)
   const runtimeRef = useRef<UgmMapRuntime | null>(null)
   const reportRootRef = useRef<HTMLDivElement | null>(null)
+  const isCapturingRef = useRef(false)
 
   const [settings, setSettings] = useState<PortalSettings>(loadSavedSettings)
   const [mapStatus, setMapStatus] = useState<'connecting' | 'ready' | 'error'>('connecting')
@@ -228,11 +229,17 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
+  const queueGeomKey = useMemo(
+    () => queue.map((q) => `${q.id}:${q.ugmNumber}`).join('|'),
+    [queue]
+  )
+
   useEffect(() => {
-    if (runtimeRef.current) {
+    if (runtimeRef.current && !isCapturingRef.current) {
       void showQueueOnArcGISView(runtimeRef.current, queue, activeId, false)
     }
-  }, [activeId, queue])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeId, queueGeomKey])
 
   // Auto-sync Tab 1 batch header metadata (UGM number, year, date, SEI, author, reg) to all queue items immediately
   useEffect(() => {
@@ -398,6 +405,7 @@ export default function App() {
     const targets = captureAllBatch ? queue : activeItem ? [activeItem] : []
     if (targets.length === 0) return
 
+    isCapturingRef.current = true
     addLog(`Iniciando captura de mapas para ${targets.length} relatório(s)...`)
     try {
       for (let tIdx = 0; tIdx < targets.length; tIdx++) {
@@ -436,6 +444,7 @@ export default function App() {
       notify(`Mapas oficiais capturados para ${targets.length} relatório(s)!`)
       setActiveTab('report')
     } finally {
+      isCapturingRef.current = false
       setBusyMessage('')
     }
   }
