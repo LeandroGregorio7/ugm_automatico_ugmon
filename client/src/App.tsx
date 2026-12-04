@@ -126,7 +126,7 @@ export default function App() {
   const [confProfile, setConfProfile] = useState<ConfidenceProfileAnalysis | null>(null)
   const [borderMaskColor, setBorderMaskColor] = useState<BorderMaskColor>('none')
   const [multiPolySummary, setMultiPolySummary] = useState<
-    Array<{ polygonIndex: number; rows: TemporalCountRow[] }>
+    Array<{ polygonIndex: number; cx: number; cy: number; rows: TemporalCountRow[] }>
   >([])
   const [inspectorIdx, setInspectorIdx] = useState<number | null>(null)
   const [inspectorZoom, setInspectorZoom] = useState<number>(150)
@@ -530,6 +530,7 @@ export default function App() {
         buildings: Awaited<ReturnType<typeof detectBuildingsInImage>>['buildings']
       }> = []
 
+      let refPolygons: Awaited<ReturnType<typeof detectBuildingsInImage>>['polygons'] | undefined
       for (let i = 0; i < sortedImgs.length; i++) {
         const img = sortedImgs[i]
         setBusyMessage(`Analisando edificações — Ano ${img.year} (${i + 1}/${sortedImgs.length})...`)
@@ -538,7 +539,9 @@ export default function App() {
           minAreaPx: areaToUse,
           maxAreaPx: DEFAULT_DETECTION_OPTIONS.maxAreaPx,
           borderColor: borderMaskColor,
+          referencePolygons: refPolygons,
         })
+        if (!refPolygons && res.polygons.length > 0) refPolygons = res.polygons
         rawPerImg.push({ img, buildings: res.buildings, polygons: res.polygons })
         const parsedYear = parseInt(img.year, 10)
         if (!Number.isNaN(parsedYear)) {
@@ -584,7 +587,7 @@ export default function App() {
       }))
       const maxPolyIdx = Math.max(0, ...rawPerImg.flatMap((e) => e.polygons.map((p) => p.index)))
       if (maxPolyIdx >= 2) {
-        const summaries: Array<{ polygonIndex: number; rows: TemporalCountRow[] }> = []
+        const summaries: Array<{ polygonIndex: number; cx: number; cy: number; rows: TemporalCountRow[] }> = []
         for (let pIdx = 1; pIdx <= maxPolyIdx; pIdx++) {
           const yearlyForPoly = rawPerImg
             .map((e) => ({
@@ -592,7 +595,13 @@ export default function App() {
               buildings: e.buildings.filter((b) => b.polygonIndex === pIdx),
             }))
             .filter((x) => !Number.isNaN(x.year))
-          summaries.push({ polygonIndex: pIdx, rows: computeTemporalChanges(yearlyForPoly) })
+          const refP = refPolygons?.find((p) => p.index === pIdx)
+          summaries.push({
+            polygonIndex: pIdx,
+            cx: refP?.cx ?? 0.5,
+            cy: refP?.cy ?? 0.5,
+            rows: computeTemporalChanges(yearlyForPoly),
+          })
         }
         setMultiPolySummary(summaries)
         notify(`Detecção concluída em ${maxPolyIdx} polígonos isolados! Você pode distribuir para a fila.`)
@@ -1544,9 +1553,47 @@ export default function App() {
                                 <button
                                   onClick={() => {
                                     if (!activeItem) return
-                                    setQueue((prev) =>
-                                      prev.map((qItem, idx) => {
-                                        const poly = multiPolySummary[idx]
+                                    setQueue((prev) => {
+                                      // Geographic alignment: normalize UGM (lon, lat) and match to normalized polygon (cx, cy)
+                                      const lons = prev.map((q) => q.metrics.lon)
+                                      const lats = prev.map((q) => q.metrics.lat)
+                                      const minLon = Math.min(...lons)
+                                      const maxLon = Math.max(...lons)
+                                      const minLat = Math.min(...lats)
+                                      const maxLat = Math.max(...lats)
+                                      const spanLon = Math.max(1e-6, maxLon - minLon)
+                                      const spanLat = Math.max(1e-6, maxLat - minLat)
+
+                                      const pxs = multiPolySummary.map((p) => p.cx)
+                                      const pys = multiPolySummary.map((p) => p.cy)
+                                      const minPx = Math.min(...pxs)
+                                      const maxPx = Math.max(...pxs)
+                                      const minPy = Math.min(...pys)
+                                      const maxPy = Math.max(...pys)
+                                      const spanPx = Math.max(1e-6, maxPx - minPx)
+                                      const spanPy = Math.max(1e-6, maxPy - minPy)
+
+                                      const pairs: Array<{ qIdx: number; pIdx: number; dist: number }> = []
+                                      prev.forEach((q, qIdx) => {
+                                        const qx = (q.metrics.lon - minLon) / spanLon
+                                        const qy = (maxLat - q.metrics.lat) / spanLat
+                                        multiPolySummary.forEach((p, pIdx) => {
+                                          const px = (p.cx - minPx) / spanPx
+                                          const py = (p.cy - minPy) / spanPy
+                                          pairs.push({ qIdx, pIdx, dist: Math.hypot(qx - px, qy - py) })
+                                        })
+                                      })
+                                      pairs.sort((a, b) => a.dist - b.dist)
+                                      const assignedQ = new Map<number, (typeof multiPolySummary)[number]>()
+                                      const usedP = new Set<number>()
+                                      for (const pair of pairs) {
+                                        if (assignedQ.has(pair.qIdx) || usedP.has(pair.pIdx)) continue
+                                        assignedQ.set(pair.qIdx, multiPolySummary[pair.pIdx])
+                                        usedP.add(pair.pIdx)
+                                      }
+
+                                      return prev.map((qItem, idx) => {
+                                        const poly = assignedQ.get(idx)
                                         if (!poly) return qItem
                                         return {
                                           ...qItem,
@@ -1554,9 +1601,9 @@ export default function App() {
                                           histImages: activeItem.histImages,
                                         }
                                       })
-                                    )
+                                    })
                                     notify(
-                                      `Contagens dos ${multiPolySummary.length} polígonos distribuídas para os relatórios da fila!`
+                                      `Contagens dos ${multiPolySummary.length} polígonos pareadas geograficamente com os UGMs da fila!`
                                     )
                                   }}
                                   className="px-2.5 py-1 rounded bg-[#00897B] text-white text-[10px] font-bold hover:bg-[#007568]"
@@ -1595,7 +1642,7 @@ export default function App() {
                               <span>Tamanho mínimo: <strong>{detectMinArea} px²</strong></span>
                               <input
                                 type="range"
-                                min="14"
+                                min="8"
                                 max="80"
                                 step="2"
                                 value={detectMinArea}
