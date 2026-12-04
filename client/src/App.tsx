@@ -96,6 +96,7 @@ export default function App() {
   const [toast, setToast] = useState('')
   const [logs, setLogs] = useState<string[]>([])
   const [showLogs, setShowLogs] = useState(false)
+  const [triageScope, setTriageScope] = useState<'batch' | 'item'>('batch')
 
   const [activeTab, setActiveTab] = useState<TabKey>('input')
   const [showPortalModal, setShowPortalModal] = useState(false)
@@ -402,7 +403,26 @@ export default function App() {
   const handleCaptureMaps = async (captureAllBatch: boolean) => {
     const runtime = runtimeRef.current
     if (!runtime) return
-    const targets = captureAllBatch ? queue : activeItem ? [activeItem] : []
+
+    // If capturing the whole batch, automatically apply the active item's deselected layers to every item
+    let workingQueue = queue
+    if (captureAllBatch && triageScope === 'item' && activeItem && activeItem.analyzed) {
+      const deselectedLayerIds = new Set(
+        activeItem.interferences.filter((i) => !i.selected).map((i) => i.layerId)
+      )
+      if (deselectedLayerIds.size > 0) {
+        workingQueue = queue.map((qItem) => ({
+          ...qItem,
+          interferences: qItem.interferences.map((inf) =>
+            deselectedLayerIds.has(inf.layerId) ? { ...inf, selected: false } : inf
+          ),
+        }))
+        setQueue(workingQueue)
+        addLog(`Filtro da triagem sincronizado automaticamente (${deselectedLayerIds.size} camada(s) desmarcada(s) em todo o lote).`)
+      }
+    }
+
+    const targets = captureAllBatch ? workingQueue : activeItem ? [activeItem] : []
     if (targets.length === 0) return
 
     isCapturingRef.current = true
@@ -1090,10 +1110,149 @@ export default function App() {
                   </div>
                 </div>
 
+                {queue.some((q) => q.analyzed) && queue.length > 1 && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 bg-sky-50 border border-sky-200 rounded p-2 text-[11px]">
+                    <div className="flex items-center gap-1">
+                      <button
+                        onClick={() => setTriageScope('batch')}
+                        className={`px-2 py-0.5 rounded font-semibold ${
+                          triageScope === 'batch' ? 'bg-[#0F3D5E] text-white' : 'bg-white text-slate-700 border border-slate-300'
+                        }`}
+                      >
+                        Todas do Lote ({queue.length} itens)
+                      </button>
+                      <button
+                        onClick={() => setTriageScope('item')}
+                        className={`px-2 py-0.5 rounded font-semibold ${
+                          triageScope === 'item' ? 'bg-[#0F3D5E] text-white' : 'bg-white text-slate-700 border border-slate-300'
+                        }`}
+                      >
+                        Só Item Ativo
+                      </button>
+                    </div>
+                    <select
+                      value={activeId || ''}
+                      onChange={(e) => setActiveId(e.target.value)}
+                      className="border border-slate-300 rounded px-2 py-0.5 bg-white text-[11px] max-w-[200px]"
+                    >
+                      {queue.map((q) => (
+                        <option key={q.id} value={q.id}>
+                          UGM {q.ugmNumber}/{q.ugmYear} ({q.interferences.filter((i) => i.selected).length} sel.)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
                 {!activeItem || !activeItem.analyzed ? (
                   <p className="text-xs text-slate-500 italic py-6 text-center">
                     Execute "Rodar Análise em Lote" na Aba 1 para consultar as camadas do WebMap.
                   </p>
+                ) : triageScope === 'batch' && queue.length > 1 ? (
+                  (() => {
+                    // Build consolidated union of ALL layers found across ANY item in the queue!
+                    const byLayer = new Map<
+                      string,
+                      {
+                        layerId: string
+                        layerName: string
+                        group: InterferenceGroup
+                        sampleFinding: string
+                        hitCount: number
+                        selectedCount: number
+                      }
+                    >()
+                    for (const q of queue) {
+                      for (const inf of q.interferences) {
+                        const existing = byLayer.get(inf.layerId)
+                        if (!existing) {
+                          byLayer.set(inf.layerId, {
+                            layerId: inf.layerId,
+                            layerName: inf.layerName,
+                            group: inf.group,
+                            sampleFinding: inf.findingText,
+                            hitCount: 1,
+                            selectedCount: inf.selected ? 1 : 0,
+                          })
+                        } else {
+                          existing.hitCount++
+                          if (inf.selected) existing.selectedCount++
+                        }
+                      }
+                    }
+                    const allLayers = Array.from(byLayer.values())
+                    return (
+                      <div className="space-y-3">
+                        {groupMeta.map((g) => {
+                          const list = allLayers
+                            .filter((l) => l.group === g.key)
+                            .sort((a, b) => a.layerName.localeCompare(b.layerName, 'pt-BR'))
+                          if (list.length === 0) return null
+                          return (
+                            <div key={g.key} className="rounded-lg border border-slate-200 overflow-hidden">
+                              <div className="px-3 py-1.5 bg-slate-100 border-b border-slate-200 flex items-center justify-between">
+                                <span className="text-xs font-bold text-[#0F3D5E]">{g.label}</span>
+                                <button
+                                  onClick={() => {
+                                    const allOn = list.every((l) => l.selectedCount === l.hitCount)
+                                    const ids = new Set(list.map((l) => l.layerId))
+                                    setQueue((prev) =>
+                                      prev.map((q) => ({
+                                        ...q,
+                                        interferences: q.interferences.map((inf) =>
+                                          ids.has(inf.layerId) ? { ...inf, selected: !allOn } : inf
+                                        ),
+                                      }))
+                                    )
+                                  }}
+                                  className="text-[11px] font-semibold text-[#0079C1] hover:underline"
+                                >
+                                  Alternar grupo no lote
+                                </button>
+                              </div>
+                              <div className="divide-y divide-slate-100">
+                                {list.map((lyr) => {
+                                  const checked = lyr.selectedCount > 0
+                                  return (
+                                    <label
+                                      key={lyr.layerId}
+                                      className="flex items-start gap-2.5 p-2.5 hover:bg-slate-50 cursor-pointer"
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        checked={checked}
+                                        onChange={(e) => {
+                                          const val = e.target.checked
+                                          setQueue((prev) =>
+                                            prev.map((q) => ({
+                                              ...q,
+                                              interferences: q.interferences.map((inf) =>
+                                                inf.layerId === lyr.layerId ? { ...inf, selected: val } : inf
+                                              ),
+                                            }))
+                                          )
+                                        }}
+                                        className="mt-0.5 rounded text-[#0079C1]"
+                                      />
+                                      <div className="min-w-0 flex-1">
+                                        <div className="text-xs font-semibold text-slate-800 flex items-center justify-between gap-2">
+                                          <span>{lyr.layerName}</span>
+                                          <span className="px-1.5 py-0.5 rounded bg-sky-100 text-[#0F3D5E] text-[10px] font-bold shrink-0">
+                                            em {lyr.hitCount}/{queue.length} pontos
+                                          </span>
+                                        </div>
+                                        <div className="text-[11px] text-slate-500 truncate">{lyr.sampleFinding}</div>
+                                      </div>
+                                    </label>
+                                  )
+                                })}
+                              </div>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    )
+                  })()
                 ) : activeItem.interferences.length === 0 ? (
                   <p className="text-xs text-slate-600 bg-amber-50 border border-amber-200 rounded p-3">
                     Nenhuma sobreposição encontrada nas {layerCount} camadas consultadas para esta área.
@@ -1742,7 +1901,7 @@ export default function App() {
                               </div>
                             </td>
                             <td className="border border-black p-2 align-top w-[42%] space-y-2">
-                              {groupMeta.slice(0, 3).map((g) => {
+                              {groupMeta.filter((g) => g.key !== 'outras' || activeItem.interferences.some((i) => i.group === 'outras' && i.selected)).map((g) => {
                                 const list = activeItem.interferences.filter(
                                   (i) => i.group === g.key && i.selected
                                 )
@@ -1954,7 +2113,7 @@ export default function App() {
                           {/* Quadro Resumo das Situações em Tabela */}
                           <table className="w-full border-collapse border border-slate-500 text-[10px]">
                             <tbody>
-                              {groupMeta.slice(0, 3).map((g) => {
+                              {groupMeta.filter((g) => g.key !== 'outras' || activeItem.interferences.some((i) => i.group === 'outras' && i.selected)).map((g) => {
                                 const list = activeItem.interferences.filter(
                                   (i) => i.group === g.key && i.selected
                                 )
