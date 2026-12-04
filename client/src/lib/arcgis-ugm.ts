@@ -824,8 +824,8 @@ async function compositeOverviewInset(
       }
       ctx.drawImage(mainImg, 0, 0)
 
-      const insetW = Math.round(mainImg.width * 0.30)
-      const insetH = Math.round(insetW * 0.66)
+      const insetW = Math.round(mainImg.width * 0.38)
+      const insetH = Math.round(insetW * 0.68)
       const ix = mainImg.width - insetW - 14
       const iy = mainImg.height - insetH - 14
 
@@ -889,7 +889,43 @@ export async function captureNativeLayerMaps(
   const layerImages: Record<string, string> = {}
 
   try {
+    // Save user's exact zoom BEFORE moving the map for the overview inset!
+    const savedUserZoom = Math.max(14, Math.min(20, Math.round(view.zoom || 17)))
+    const effectiveZoom = captureZoom === 'current' ? savedUserZoom : captureZoom
+
     const geom = geojsonToArcGISGeometry(item.feature)
+    const centerPt = new Point({
+      longitude: item.metrics.lon,
+      latitude: item.metrics.lat,
+      spatialReference: { wkid: 4326 },
+    })
+
+    hideAllOperational()
+
+    // 0. OVERVIEW INSET MAP (RA / neighborhood scale at zoom 14.5 with bold red marker — matches UGM 558/2026 PDF!)
+    try {
+      onProgress?.(`Capturando Localização Geral (RA) — UGM ${item.ugmNumber}/${item.ugmYear}...`)
+      runtime.aoiLayer.removeAll()
+      runtime.aoiLayer.add(
+        new Graphic({
+          geometry: centerPt,
+          symbol: new SimpleMarkerSymbol({
+            style: 'circle',
+            color: [220, 38, 38, 0.95],
+            size: 18,
+            outline: new SimpleLineSymbol({ color: [255, 255, 255, 1], width: 2.5 }),
+          }),
+        })
+      )
+      await view.goTo({ target: centerPt, zoom: 14.5 }, { animate: false })
+      await waitForLayerRender(view, null)
+      const ovShot = await view.takeScreenshot({ format: 'jpg', quality: 88, width: 520, height: 355 })
+      overviewMapDataUrl = ovShot.dataUrl
+    } catch {
+      // ignore inset error
+    }
+
+    // 1. MAPA 1: SITUAÇÃO (restore/apply exact effectiveZoom!)
     runtime.aoiLayer.removeAll()
     runtime.aoiLayer.add(
       new Graphic({
@@ -897,32 +933,10 @@ export async function captureNativeLayerMaps(
         symbol: geom.type === 'point' ? AOI_POINT_SYMBOL : AOI_POLY_SYMBOL,
       })
     )
-
-    hideAllOperational()
-
-    // 0. OVERVIEW INSET MAP (Zoom-out RA / DF at zoom 12)
-    try {
-      onProgress?.(`Capturando Mapa de Localização Geral (DF/RA) — UGM ${item.ugmNumber}/${item.ugmYear}...`)
-      const centerPt = new Point({
-        longitude: item.metrics.lon,
-        latitude: item.metrics.lat,
-        spatialReference: { wkid: 4326 },
-      })
-      await view.goTo({ target: centerPt, zoom: 12 }, { animate: false })
-      await waitForLayerRender(view, null)
-      const ovShot = await view.takeScreenshot({ format: 'jpg', quality: 85, width: 480, height: 320 })
-      overviewMapDataUrl = ovShot.dataUrl
-    } catch {
-      // ignore inset error
-    }
-
-    // 1. MAPA 1: SITUAÇÃO (with user-selected captureZoom!)
-    if (captureZoom !== 'current') {
-      if (geom.type === 'point') {
-        await view.goTo({ target: geom, zoom: captureZoom }, { animate: false })
-      } else if (geom.extent) {
-        await view.goTo(geom.extent.expand(1.6), { animate: false })
-      }
+    if (geom.type === 'point' || captureZoom === 'current') {
+      await view.goTo({ target: centerPt, zoom: effectiveZoom }, { animate: false })
+    } else if (geom.extent) {
+      await view.goTo(geom.extent.expand(1.6), { animate: false })
     }
     await new Promise((r) => setTimeout(r, 250))
 
