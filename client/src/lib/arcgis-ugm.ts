@@ -400,42 +400,101 @@ export async function showQueueOnArcGISView(
 function resolveLegendFromRenderer(
   layer: FeatureLayer,
   attrs: Record<string, unknown>
-): { legendColor: string; legendLabel: string } {
+): { legendColor: string; legendOutlineColor: string; legendLabel: string } {
   const renderer = layer.renderer as unknown as Record<string, any> | null | undefined
-  const colorToCss = (c: any): string => {
-    if (!c) return '#0079C1'
-    if (typeof c.toCss === 'function') return c.toCss(true)
-    if (Array.isArray(c) && c.length >= 3) {
-      const a = c.length >= 4 ? (c[3] > 1 ? c[3] / 255 : c[3]) : 0.85
-      return `rgba(${c[0]}, ${c[1]}, ${c[2]}, ${a})`
+
+  const colorObjToCss = (c: any): { css: string; alpha: number } => {
+    if (!c) return { css: 'transparent', alpha: 0 }
+    if (typeof c === 'string') return { css: c, alpha: 1 }
+    if (typeof c.r === 'number' && typeof c.g === 'number' && typeof c.b === 'number') {
+      const alpha = typeof c.a === 'number' ? (c.a > 1 ? c.a / 255 : c.a) : 1
+      if (alpha < 0.04) return { css: 'transparent', alpha: 0 }
+      return { css: `rgba(${Math.round(c.r)}, ${Math.round(c.g)}, ${Math.round(c.b)}, ${Math.max(0.45, alpha)})`, alpha }
     }
-    return '#0079C1'
+    if (Array.isArray(c) && c.length >= 3) {
+      const alpha = c.length >= 4 ? (c[3] > 1 ? c[3] / 255 : c[3]) : 1
+      if (alpha < 0.04) return { css: 'transparent', alpha: 0 }
+      return { css: `rgba(${Math.round(c[0])}, ${Math.round(c[1])}, ${Math.round(c[2])}, ${Math.max(0.45, alpha)})`, alpha }
+    }
+    if (typeof c.toCss === 'function') {
+      const css = c.toCss(true)
+      return { css, alpha: css.includes(', 0)') || css.includes(',0)') ? 0 : 1 }
+    }
+    return { css: 'transparent', alpha: 0 }
   }
 
-  if (!renderer) return { legendColor: '#0079C1', legendLabel: layer.title || '' }
+  const extractSymbolColors = (sym: any): { fill: string; outline: string } => {
+    if (!sym) return { fill: '#0079C1', outline: '#0F3D5E' }
+    // Handle CIMSymbol (ArcGIS Enterprise Pro-published layers like PDOT, Terracap, Ações Judiciais)
+    const cimLayers = sym?.data?.symbol?.symbolLayers
+    if (Array.isArray(cimLayers)) {
+      let fill = 'transparent'
+      let outline = '#0F3D5E'
+      for (const sl of cimLayers) {
+        if (sl.enable === false) continue
+        if (sl.type === 'CIMSolidFill' && sl.color) {
+          const parsed = colorObjToCss(sl.color)
+          if (parsed.alpha > 0.04) fill = parsed.css
+        } else if (sl.type === 'CIMSolidStroke' && sl.color) {
+          const parsed = colorObjToCss(sl.color)
+          if (parsed.alpha > 0.04) outline = parsed.css
+        }
+      }
+      if (fill !== 'transparent' || outline !== '#0F3D5E') {
+        return { fill, outline }
+      }
+    }
+    const fParsed = colorObjToCss(sym.color)
+    const oParsed = colorObjToCss(sym.outline?.color)
+    if (sym.type === 'simple-line') {
+      return { fill: 'transparent', outline: fParsed.alpha > 0.04 ? fParsed.css : '#0079C1' }
+    }
+    return {
+      fill: fParsed.alpha > 0.04 ? fParsed.css : 'transparent',
+      outline: oParsed.alpha > 0.04 ? oParsed.css : fParsed.alpha > 0.04 ? '#334155' : '#0079C1',
+    }
+  }
+
+  const getAttrInsensitive = (fieldName?: string): unknown => {
+    if (!fieldName) return undefined
+    if (fieldName in attrs) return attrs[fieldName]
+    const hit = Object.keys(attrs).find((k) => k.toLowerCase() === fieldName.toLowerCase())
+    return hit ? attrs[hit] : undefined
+  }
+
+  if (!renderer) {
+    return { legendColor: '#0079C1', legendOutlineColor: '#0F3D5E', legendLabel: layer.title || '' }
+  }
 
   if (renderer.type === 'simple' && renderer.symbol) {
+    const { fill, outline } = extractSymbolColors(renderer.symbol)
     return {
-      legendColor: colorToCss(renderer.symbol.color || renderer.symbol.outline?.color),
+      legendColor: fill,
+      legendOutlineColor: outline,
       legendLabel: renderer.label || layer.title || '',
     }
   }
 
   if (renderer.type === 'unique-value' && Array.isArray(renderer.uniqueValueInfos)) {
     const field = renderer.field as string | undefined
-    const rawVal = field ? attrs[field] : undefined
+    const rawVal = getAttrInsensitive(field)
+    const normVal = String(rawVal ?? '').trim().toLowerCase()
     const match = renderer.uniqueValueInfos.find(
-      (info: any) => String(info.value ?? '').toLowerCase() === String(rawVal ?? '').toLowerCase()
+      (info: any) => String(info.value ?? '').trim().toLowerCase() === normVal
     )
     if (match) {
+      const { fill, outline } = extractSymbolColors(match.symbol)
       return {
-        legendColor: colorToCss(match.symbol?.color || match.symbol?.outline?.color),
+        legendColor: fill,
+        legendOutlineColor: outline,
         legendLabel: match.label || String(match.value || layer.title || ''),
       }
     }
     if (renderer.defaultSymbol) {
+      const { fill, outline } = extractSymbolColors(renderer.defaultSymbol)
       return {
-        legendColor: colorToCss(renderer.defaultSymbol.color),
+        legendColor: fill,
+        legendOutlineColor: outline,
         legendLabel: renderer.defaultLabel || layer.title || '',
       }
     }
@@ -443,19 +502,21 @@ function resolveLegendFromRenderer(
 
   if (renderer.type === 'class-breaks' && Array.isArray(renderer.classBreakInfos)) {
     const field = renderer.field as string | undefined
-    const numVal = field ? Number(attrs[field]) : NaN
+    const numVal = Number(getAttrInsensitive(field))
     const match = renderer.classBreakInfos.find(
       (info: any) => !Number.isNaN(numVal) && numVal >= info.minValue && numVal <= info.maxValue
     )
     if (match) {
+      const { fill, outline } = extractSymbolColors(match.symbol)
       return {
-        legendColor: colorToCss(match.symbol?.color),
+        legendColor: fill,
+        legendOutlineColor: outline,
         legendLabel: match.label || layer.title || '',
       }
     }
   }
 
-  return { legendColor: '#0079C1', legendLabel: layer.title || '' }
+  return { legendColor: '#0079C1', legendOutlineColor: '#0F3D5E', legendLabel: layer.title || '' }
 }
 
 function summarizeAttributes(
@@ -503,7 +564,7 @@ function summarizeAttributes(
       : ''
 
   const finding = label ? `Incide em ${layerTitle}: ${label}` : `Incide em ${layerTitle}`
-  const cleanAttributes = entries.slice(0, 6).map(([key, v]) => ({ key, value: String(v).trim() }))
+  const cleanAttributes = entries.slice(0, 8).map(([key, v]) => ({ key, value: String(v).trim() }))
   const detail = cleanAttributes.map((a) => `${a.key}: ${a.value}`).join(' | ')
   return { finding, detail, cleanAttributes }
 }
@@ -532,7 +593,7 @@ export async function runSpatialInterference(
         const res = await item.layer.queryFeatures(query)
         if (res.features.length > 0) {
           const firstAttrs = (res.features[0].attributes || {}) as Record<string, unknown>
-          const { legendColor, legendLabel } = resolveLegendFromRenderer(item.layer, firstAttrs)
+          const { legendColor, legendOutlineColor, legendLabel } = resolveLegendFromRenderer(item.layer, firstAttrs)
           const { finding, detail, cleanAttributes } = summarizeAttributes(
             firstAttrs,
             item.title,
@@ -547,6 +608,7 @@ export async function runSpatialInterference(
             detailText: detail || `${res.features.length} registro(s) intersectado(s)`,
             attributes: cleanAttributes,
             legendColor,
+            legendOutlineColor,
             legendLabel,
             featureCount: res.features.length,
             source: `Monitora-DF / ${item.groupTitle}`,
@@ -594,7 +656,7 @@ function nextFrames(count = 2): Promise<void> {
 
 async function waitForLayerRender(view: MapView, layer: FeatureLayer | null) {
   // Give ArcGIS WebGL pipeline time to kick off tile/feature refresh before checking .updating
-  await new Promise((r) => setTimeout(r, 300))
+  await new Promise((r) => setTimeout(r, 520))
   try {
     if (layer) {
       if (!layer.loaded) await layer.load()
@@ -637,63 +699,162 @@ async function compositeLegendCard(
       }
       ctx.drawImage(img, 0, 0)
 
-      const attrs = inf.attributes && inf.attributes.length > 0 ? inf.attributes.slice(0, 5) : []
-      const cardW = Math.min(390, Math.round(img.width * 0.34))
-      const rowH = 22
-      const cardH = 66 + attrs.length * rowH + 14
-      const x = img.width - cardW - 18
-      const y = 18
+      const attrs = inf.attributes && inf.attributes.length > 0 ? inf.attributes.slice(0, 7) : []
+      const cardW = Math.min(460, Math.round(img.width * 0.43))
+      const keyColW = 138
+      const valColX = keyColW + 14
+      const valMaxW = cardW - valColX - 12
 
-      // Drop shadow & white card
+      const wrapText = (text: string, maxW: number): string[] => {
+        const words = String(text || '').split(/\s+/)
+        const lines: string[] = []
+        let line = ''
+        for (const w of words) {
+          const test = line ? `${line} ${w}` : w
+          if (ctx.measureText(test).width > maxW && line) {
+            lines.push(line)
+            line = w
+          } else {
+            line = test
+          }
+        }
+        if (line) lines.push(line)
+        return lines.length > 0 ? lines.slice(0, 4) : ['—']
+      }
+
+      ctx.font = '11px Arial, sans-serif'
+      const preparedRows = attrs.map((attr) => {
+        const cleanKey = attr.key.length > 20 ? attr.key.slice(0, 19) + '…' : attr.key
+        const valLines = wrapText(attr.value, valMaxW)
+        return { key: cleanKey, valLines }
+      })
+
+      const totalValLines = preparedRows.reduce((acc, r) => acc + r.valLines.length, 0)
+      const cardH = Math.min(img.height - 32, 74 + totalValLines * 15 + preparedRows.length * 6 + 10)
+      const x = img.width - cardW - 14
+      const y = 14
+
       ctx.save()
-      ctx.shadowColor = 'rgba(15, 23, 42, 0.35)'
+      ctx.shadowColor = 'rgba(15, 23, 42, 0.38)'
       ctx.shadowBlur = 12
       ctx.fillStyle = 'rgba(255, 255, 255, 0.96)'
       ctx.fillRect(x, y, cardW, cardH)
       ctx.restore()
+      ctx.strokeStyle = '#CBD5E1'
+      ctx.lineWidth = 1
+      ctx.strokeRect(x, y, cardW, cardH)
 
-      // Card header bar (DF Legal Navy)
+      // Header bar
       ctx.fillStyle = '#0F3D5E'
       ctx.fillRect(x, y, cardW, 30)
       ctx.fillStyle = '#FFFFFF'
       ctx.font = 'bold 13px Arial, sans-serif'
-      ctx.fillText(inf.layerName.slice(0, 44), x + 10, y + 20)
+      ctx.fillText(inf.layerName.slice(0, 52), x + 10, y + 20)
 
-      // Legend swatch + class label
-      ctx.fillStyle = inf.legendColor || '#0079C1'
-      ctx.fillRect(x + 10, y + 40, 18, 14)
-      ctx.strokeStyle = '#334155'
-      ctx.lineWidth = 1
-      ctx.strokeRect(x + 10, y + 40, 18, 14)
+      // Real Renderer Color Swatch (supports both solid fill and hollow colored outline!)
+      const fillCss = inf.legendColor || 'transparent'
+      const outlineCss = inf.legendOutlineColor || '#0F3D5E'
+      if (fillCss !== 'transparent') {
+        ctx.fillStyle = fillCss
+        ctx.fillRect(x + 10, y + 39, 22, 15)
+      } else {
+        ctx.fillStyle = '#FFFFFF'
+        ctx.fillRect(x + 10, y + 39, 22, 15)
+      }
+      ctx.strokeStyle = outlineCss
+      ctx.lineWidth = fillCss === 'transparent' ? 2.8 : 1.5
+      ctx.strokeRect(x + 10, y + 39, 22, 15)
 
       ctx.fillStyle = '#0F172A'
       ctx.font = 'bold 12px Arial, sans-serif'
-      ctx.fillText((inf.legendLabel || inf.layerName).slice(0, 42), x + 36, y + 51)
+      ctx.fillText((inf.legendLabel || inf.layerName).slice(0, 48), x + 40, y + 51)
 
-      // Divider
       ctx.strokeStyle = '#E2E8F0'
+      ctx.lineWidth = 1
       ctx.beginPath()
-      ctx.moveTo(x + 10, y + 62)
-      ctx.lineTo(x + cardW - 10, y + 62)
+      ctx.moveTo(x + 10, y + 63)
+      ctx.lineTo(x + cardW - 10, y + 63)
       ctx.stroke()
 
-      // Attribute rows
-      let ry = y + 80
-      for (const attr of attrs) {
+      // Clean 2-column wrapped attributes
+      let ry = y + 79
+      for (const row of preparedRows) {
+        if (ry > y + cardH - 10) break
         ctx.fillStyle = '#475569'
         ctx.font = 'bold 11px Arial, sans-serif'
-        ctx.fillText(`${attr.key}:`, x + 10, ry)
+        ctx.fillText(`${row.key}:`, x + 10, ry)
         ctx.fillStyle = '#0F172A'
         ctx.font = '11px Arial, sans-serif'
-        const valStr = attr.value.length > 34 ? attr.value.slice(0, 33) + '…' : attr.value
-        ctx.fillText(valStr, x + 118, ry)
-        ry += rowH
+        for (const vLine of row.valLines) {
+          if (ry > y + cardH - 8) break
+          ctx.fillText(vLine, x + valColX, ry)
+          ry += 15
+        }
+        ry += 6
       }
 
-      resolve(canvas.toDataURL('image/jpeg', 0.91))
+      resolve(canvas.toDataURL('image/jpeg', 0.92))
     }
     img.onerror = () => resolve(shotDataUrl)
     img.src = shotDataUrl
+  })
+}
+
+/**
+ * Composites the DF/RA Zoom-Out Overview Inset Map into the bottom-right corner of Mapa 1 (Situação).
+ */
+async function compositeOverviewInset(
+  mainMapDataUrl: string,
+  overviewDataUrl: string
+): Promise<string> {
+  if (!mainMapDataUrl || !overviewDataUrl) return mainMapDataUrl
+  return new Promise((resolve) => {
+    const mainImg = new Image()
+    const ovImg = new Image()
+    let loaded = 0
+    const onDone = () => {
+      if (++loaded < 2) return
+      const canvas = document.createElement('canvas')
+      canvas.width = mainImg.width
+      canvas.height = mainImg.height
+      const ctx = canvas.getContext('2d')
+      if (!ctx) {
+        resolve(mainMapDataUrl)
+        return
+      }
+      ctx.drawImage(mainImg, 0, 0)
+
+      const insetW = Math.round(mainImg.width * 0.30)
+      const insetH = Math.round(insetW * 0.66)
+      const ix = mainImg.width - insetW - 14
+      const iy = mainImg.height - insetH - 14
+
+      ctx.save()
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.45)'
+      ctx.shadowBlur = 10
+      ctx.fillStyle = '#FFFFFF'
+      ctx.fillRect(ix - 3, iy - 22, insetW + 6, insetH + 25)
+      ctx.restore()
+
+      ctx.fillStyle = '#0F3D5E'
+      ctx.fillRect(ix - 3, iy - 22, insetW + 6, 20)
+      ctx.fillStyle = '#FFFFFF'
+      ctx.font = 'bold 11px Arial, sans-serif'
+      ctx.fillText('LOCALIZAÇÃO GERAL (RA / DF)', ix + 4, iy - 8)
+
+      ctx.drawImage(ovImg, ix, iy, insetW, insetH)
+      ctx.strokeStyle = '#0F3D5E'
+      ctx.lineWidth = 2
+      ctx.strokeRect(ix - 3, iy - 22, insetW + 6, insetH + 25)
+
+      resolve(canvas.toDataURL('image/jpeg', 0.92))
+    }
+    mainImg.onload = onDone
+    ovImg.onload = onDone
+    mainImg.onerror = () => resolve(mainMapDataUrl)
+    ovImg.onerror = () => resolve(mainMapDataUrl)
+    mainImg.src = mainMapDataUrl
+    ovImg.src = overviewDataUrl
   })
 }
 
@@ -701,8 +862,9 @@ export async function captureNativeLayerMaps(
   runtime: UgmMapRuntime,
   item: UgmQueueItem,
   onProgress?: (msg: string) => void,
-  onLog?: (msg: string) => void
-): Promise<{ situationMapDataUrl: string; layerImages: Record<string, string> }> {
+  onLog?: (msg: string) => void,
+  captureZoom: number | 'current' = 17
+): Promise<{ situationMapDataUrl: string; overviewMapDataUrl: string; layerImages: Record<string, string> }> {
   const { view, webMap, operationalLayers } = runtime
   const savedVisibility = new Map<Layer, boolean>()
 
@@ -723,19 +885,54 @@ export async function captureNativeLayerMaps(
   }
 
   let situationMapDataUrl = item.situationMapDataUrl || ''
+  let overviewMapDataUrl = item.overviewMapDataUrl || ''
   const layerImages: Record<string, string> = {}
 
   try {
-    await showFeatureOnArcGISView(runtime, item.feature)
-    await new Promise((r) => setTimeout(r, 200))
+    const geom = geojsonToArcGISGeometry(item.feature)
+    runtime.aoiLayer.removeAll()
+    runtime.aoiLayer.add(
+      new Graphic({
+        geometry: geom,
+        symbol: geom.type === 'point' ? AOI_POINT_SYMBOL : AOI_POLY_SYMBOL,
+      })
+    )
 
-    // 1. MAPA 1: SITUAÇÃO
     hideAllOperational()
+
+    // 0. OVERVIEW INSET MAP (Zoom-out RA / DF at zoom 12)
+    try {
+      onProgress?.(`Capturando Mapa de Localização Geral (DF/RA) — UGM ${item.ugmNumber}/${item.ugmYear}...`)
+      const centerPt = new Point({
+        longitude: item.metrics.lon,
+        latitude: item.metrics.lat,
+        spatialReference: { wkid: 4326 },
+      })
+      await view.goTo({ target: centerPt, zoom: 12 }, { animate: false })
+      await waitForLayerRender(view, null)
+      const ovShot = await view.takeScreenshot({ format: 'jpg', quality: 85, width: 480, height: 320 })
+      overviewMapDataUrl = ovShot.dataUrl
+    } catch {
+      // ignore inset error
+    }
+
+    // 1. MAPA 1: SITUAÇÃO (with user-selected captureZoom!)
+    if (captureZoom !== 'current') {
+      if (geom.type === 'point') {
+        await view.goTo({ target: geom, zoom: captureZoom }, { animate: false })
+      } else if (geom.extent) {
+        await view.goTo(geom.extent.expand(1.6), { animate: false })
+      }
+    }
+    await new Promise((r) => setTimeout(r, 250))
+
     onProgress?.(`Capturando Mapa 1 (Situação) — UGM ${item.ugmNumber}/${item.ugmYear}...`)
     await waitForLayerRender(view, null)
     try {
-      const sitShot = await view.takeScreenshot({ format: 'jpg', quality: 88, width: 1080, height: 660 })
-      situationMapDataUrl = sitShot.dataUrl
+      const sitShot = await view.takeScreenshot({ format: 'jpg', quality: 90, width: 1120, height: 690 })
+      situationMapDataUrl = overviewMapDataUrl
+        ? await compositeOverviewInset(sitShot.dataUrl, overviewMapDataUrl)
+        : sitShot.dataUrl
     } catch (err) {
       onLog?.(`Aviso: falha ao capturar Mapa 1 do UGM ${item.ugmNumber}: ${err instanceof Error ? err.message : String(err)}`)
     }
@@ -749,6 +946,8 @@ export async function captureNativeLayerMaps(
       if (!target) continue
 
       const prevLabelsVisible = target.layer.labelsVisible
+      const prevMinScale = target.layer.minScale
+      const prevMaxScale = target.layer.maxScale
       try {
         hideAllOperational()
         target.parents.forEach((p) => {
@@ -756,6 +955,8 @@ export async function captureNativeLayerMaps(
         })
         // Temporarily disable vector labels during screenshot to prevent ArcGIS 4.33 WebGL 'vertexStart' crash
         target.layer.labelsVisible = false
+        target.layer.minScale = 0
+        target.layer.maxScale = 0
         target.layer.visible = true
 
         onProgress?.(`UGM ${item.ugmNumber} • Mapa ${idx + 2}/${orderedSelected.length + 1}: ${inf.layerName}...`)
@@ -773,11 +974,14 @@ export async function captureNativeLayerMaps(
         }
       } finally {
         target.layer.labelsVisible = prevLabelsVisible
+        target.layer.minScale = prevMinScale
+        target.layer.maxScale = prevMaxScale
       }
     }
 
     return {
       situationMapDataUrl,
+      overviewMapDataUrl,
       layerImages,
     }
   } finally {
@@ -812,5 +1016,58 @@ export async function exportEnterprisePrintPdf(
     return await tryLayout(settings.layoutName || 'layout_a4_paisagem')
   } catch {
     return await tryLayout('map-only')
+  }
+}
+
+
+/**
+ * Quickly recaptures ONLY Mapa 1 (Situação) with a custom zoom level (or the current MapView framing)
+ * while keeping the DF/RA overview inset composited in the bottom-right corner.
+ */
+export async function recaptureSituationMapOnly(
+  runtime: UgmMapRuntime,
+  item: UgmQueueItem,
+  zoomOption: number | 'current'
+): Promise<string> {
+  const { view, webMap, operationalLayers } = runtime
+  const savedVisibility = new Map<Layer, boolean>()
+
+  webMap.layers.forEach((l) => {
+    if (l.id === 'ugm-aoi-layer') return
+    savedVisibility.set(l, l.visible)
+    l.visible = false
+  })
+  operationalLayers.forEach((op) => {
+    savedVisibility.set(op.layer, op.layer.visible)
+    op.layer.visible = false
+  })
+
+  try {
+    const geom = geojsonToArcGISGeometry(item.feature)
+    runtime.aoiLayer.removeAll()
+    runtime.aoiLayer.add(
+      new Graphic({
+        geometry: geom,
+        symbol: geom.type === 'point' ? AOI_POINT_SYMBOL : AOI_POLY_SYMBOL,
+      })
+    )
+
+    if (zoomOption !== 'current') {
+      const centerPt = new Point({
+        longitude: item.metrics.lon,
+        latitude: item.metrics.lat,
+        spatialReference: { wkid: 4326 },
+      })
+      await view.goTo({ target: centerPt, zoom: zoomOption }, { animate: false })
+    }
+    await waitForLayerRender(view, null)
+    const sitShot = await view.takeScreenshot({ format: 'jpg', quality: 90, width: 1120, height: 690 })
+    return item.overviewMapDataUrl
+      ? await compositeOverviewInset(sitShot.dataUrl, item.overviewMapDataUrl)
+      : sitShot.dataUrl
+  } finally {
+    savedVisibility.forEach((vis, layer) => {
+      layer.visible = vis
+    })
   }
 }

@@ -1076,3 +1076,108 @@ export function computeTemporalChanges(
 
   return rows
 }
+
+
+/**
+ * Renders a zoomed-in, cropped historical image focused STRICTLY on one specific polygon (e.g., UGM 629),
+ * showing ONLY that polygon's outline, its own detected buildings, and its own Total / +Novas / -Removidas banner.
+ */
+export async function renderCroppedPolygonImage(
+  dataUrl: string,
+  yearLabel: string,
+  polygon: DrawnPolygonRegion,
+  buildingsInPoly: DetectedBuilding[],
+  minConfidence: number,
+  ugmLabel: string,
+  delta?: { added: number; removed: number }
+): Promise<string> {
+  const img = await loadImage(dataUrl)
+  const fullW = img.naturalWidth || img.width || 960
+  const fullH = img.naturalHeight || img.height || 600
+  const analysisW = Math.min(960, fullW)
+  const scaleBack = fullW / analysisW
+
+  const [bx0, by0, bx1, by1] = polygon.bbox
+  const bw = Math.max(20, bx1 - bx0)
+  const bh = Math.max(20, by1 - by0)
+  const padX = Math.round(bw * 0.45)
+  const padY = Math.round(bh * 0.45)
+
+  const cropX0 = Math.max(0, Math.round((bx0 - padX) * scaleBack))
+  const cropY0 = Math.max(0, Math.round((by0 - padY) * scaleBack))
+  const cropX1 = Math.min(fullW, Math.round((bx1 + padX) * scaleBack))
+  const cropY1 = Math.min(fullH, Math.round((by1 + padY) * scaleBack))
+  const cropW = Math.max(40, cropX1 - cropX0)
+  const cropH = Math.max(40, cropY1 - cropY0)
+
+  const outW = 900
+  const outH = Math.max(420, Math.min(720, Math.round((cropH / cropW) * outW)))
+  const outCanvas = document.createElement('canvas')
+  outCanvas.width = outW
+  outCanvas.height = outH
+  const ctx = outCanvas.getContext('2d')
+  if (!ctx) return dataUrl
+
+  ctx.drawImage(img, cropX0, cropY0, cropW, cropH, 0, 0, outW, outH)
+
+  const mapX = (ax: number) => ((ax * scaleBack - cropX0) / cropW) * outW
+  const mapY = (ay: number) => ((ay * scaleBack - cropY0) / cropH) * outH
+
+  // Draw ONLY this polygon's outline
+  if (polygon.hull.length >= 3) {
+    ctx.save()
+    ctx.beginPath()
+    ctx.moveTo(mapX(polygon.hull[0][0]), mapY(polygon.hull[0][1]))
+    for (let i = 1; i < polygon.hull.length; i++) {
+      ctx.lineTo(mapX(polygon.hull[i][0]), mapY(polygon.hull[i][1]))
+    }
+    ctx.closePath()
+    ctx.fillStyle = 'rgba(34, 211, 238, 0.10)'
+    ctx.fill()
+    ctx.lineWidth = 3
+    ctx.strokeStyle = '#FACC15'
+    ctx.stroke()
+    ctx.restore()
+  }
+
+  // Draw ONLY buildings inside this polygon
+  ctx.lineWidth = 2
+  ctx.font = 'bold 12px Arial, sans-serif'
+  for (const b of buildingsInPoly) {
+    const rx = mapX(b.x)
+    const ry = mapY(b.y)
+    const rw = Math.max(8, mapX(b.x + b.w) - rx)
+    const rh = Math.max(8, mapY(b.y + b.h) - ry)
+    ctx.strokeStyle = 'rgba(34, 211, 238, 0.9)'
+    ctx.strokeRect(rx + 1, ry + 1, Math.max(4, rw - 2), Math.max(4, rh - 2))
+    ctx.strokeStyle = '#EF4444'
+    ctx.strokeRect(rx, ry, rw, rh)
+
+    const lbl = b.confidence.toFixed(2)
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.72)'
+    ctx.fillRect(rx, Math.max(34, ry - 14), 30, 14)
+    ctx.fillStyle = '#FACC15'
+    ctx.fillText(lbl, rx + 2, Math.max(45, ry - 3))
+  }
+
+  // Top banner dedicated to this specific UGM
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.84)'
+  ctx.fillRect(0, 0, outW, 34)
+  ctx.fillStyle = '#FFFFFF'
+  ctx.font = 'bold 14px Arial, sans-serif'
+  ctx.textAlign = 'left'
+  ctx.fillText(`${ugmLabel} — Ano ${yearLabel} (Limiar ≥ ${minConfidence.toFixed(2)})`, 12, 22)
+  ctx.textAlign = 'right'
+  ctx.fillStyle = '#FACC15'
+  if (delta) {
+    ctx.fillText(
+      `Total: ${buildingsInPoly.length}   |   +${delta.added} Novas   |   -${delta.removed} Removidas`,
+      outW - 12,
+      22
+    )
+  } else {
+    ctx.fillText(`Detectadas: ${buildingsInPoly.length}`, outW - 12, 22)
+  }
+
+  return outCanvas.toDataURL('image/jpeg', 0.91)
+}
