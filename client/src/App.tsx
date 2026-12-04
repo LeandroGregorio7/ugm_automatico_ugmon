@@ -29,6 +29,7 @@ import {
   DEFAULT_PORTAL_SETTINGS,
   captureNativeLayerMaps,
   createUgmMapRuntime,
+  recaptureSituationMapOnly,
   runSpatialInterference,
   showQueueOnArcGISView,
   type UgmMapRuntime,
@@ -47,6 +48,7 @@ import {
   computeTemporalChanges,
   detectBuildingsInImage,
   renderAnnotatedDetectionImage,
+  renderCroppedPolygonImage,
   type BorderMaskColor,
   type ConfidenceProfileAnalysis,
   type TemporalCountRow,
@@ -87,6 +89,11 @@ export default function App() {
   const runtimeRef = useRef<UgmMapRuntime | null>(null)
   const reportRootRef = useRef<HTMLDivElement | null>(null)
   const isCapturingRef = useRef(false)
+  const lastMultiDetectRef = useRef<Array<{
+    img: { year: string; dataUrl: string; label: string }
+    buildings: Awaited<ReturnType<typeof detectBuildingsInImage>>['buildings']
+    polygons: Awaited<ReturnType<typeof detectBuildingsInImage>>['polygons']
+  }>>([])
 
   const [settings, setSettings] = useState<PortalSettings>(loadSavedSettings)
   const [mapStatus, setMapStatus] = useState<'connecting' | 'ready' | 'error'>('connecting')
@@ -97,6 +104,7 @@ export default function App() {
   const [logs, setLogs] = useState<string[]>([])
   const [showLogs, setShowLogs] = useState(false)
   const [triageScope, setTriageScope] = useState<'batch' | 'item'>('batch')
+  const [captureZoom, setCaptureZoom] = useState<number | 'current'>(17)
 
   const [activeTab, setActiveTab] = useState<TabKey>('input')
   const [showPortalModal, setShowPortalModal] = useState(false)
@@ -436,7 +444,8 @@ export default function App() {
             runtime,
             item,
             (msg) => setBusyMessage(`[${tIdx + 1}/${targets.length}] ${msg}`),
-            addLog
+            addLog,
+            captureZoom
           )
           // Save incrementally after each item so progress is never lost
           setQueue((prev) =>
@@ -446,6 +455,7 @@ export default function App() {
                 : {
                     ...qItem,
                     situationMapDataUrl: cap.situationMapDataUrl,
+                    overviewMapDataUrl: cap.overviewMapDataUrl,
                     interferences: qItem.interferences.map((inf) => ({
                       ...inf,
                       mapImageDataUrl: cap.layerImages[inf.id] || inf.mapImageDataUrl,
@@ -585,6 +595,7 @@ export default function App() {
         occupancy: temporalRows.length > 0 ? temporalRows : it.occupancy,
         conclusionText: `${dynamicNote}${methodNote}`,
       }))
+      lastMultiDetectRef.current = rawPerImg
       const maxPolyIdx = Math.max(0, ...rawPerImg.flatMap((e) => e.polygons.map((p) => p.index)))
       if (maxPolyIdx >= 2) {
         const summaries: Array<{ polygonIndex: number; cx: number; cy: number; rows: TemporalCountRow[] }> = []
@@ -1094,6 +1105,21 @@ export default function App() {
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
+                    <select
+                      value={String(captureZoom)}
+                      onChange={(e) =>
+                        setCaptureZoom(e.target.value === 'current' ? 'current' : Number(e.target.value))
+                      }
+                      className="text-[11px] border border-slate-300 rounded px-1.5 py-1 bg-white text-slate-700"
+                      title="Nível de zoom para captura dos mapas"
+                    >
+                      <option value="15">Zoom 15 (Afastado)</option>
+                      <option value="16">Zoom 16 (Bairro)</option>
+                      <option value="17">Zoom 17 (Padrão)</option>
+                      <option value="18">Zoom 18 (Próximo)</option>
+                      <option value="19">Zoom 19 (Lote)</option>
+                      <option value="current">Usar Zoom do Mapa</option>
+                    </select>
                     <button
                       onClick={handleApplyTriageToBatch}
                       className="px-2.5 py-1 rounded text-[11px] font-semibold bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-300"
@@ -1551,12 +1577,13 @@ export default function App() {
                                   {multiPolySummary.length} polígonos isolados detectados no print!
                                 </span>
                                 <button
-                                  onClick={() => {
-                                    if (!activeItem) return
-                                    setQueue((prev) => {
-                                      // Geographic alignment: normalize UGM (lon, lat) and match to normalized polygon (cx, cy)
-                                      const lons = prev.map((q) => q.metrics.lon)
-                                      const lats = prev.map((q) => q.metrics.lat)
+                                  onClick={async () => {
+                                    if (!activeItem || lastMultiDetectRef.current.length === 0) return
+                                    setBusyMessage('Recortando imagens históricas individuais para cada UGM da fila...')
+                                    try {
+                                      // 1. Geographic alignment: match each UGM (lon, lat) to its physical polygon (cx, cy)
+                                      const lons = queue.map((q) => q.metrics.lon)
+                                      const lats = queue.map((q) => q.metrics.lat)
                                       const minLon = Math.min(...lons)
                                       const maxLon = Math.max(...lons)
                                       const minLat = Math.min(...lats)
@@ -1574,7 +1601,7 @@ export default function App() {
                                       const spanPy = Math.max(1e-6, maxPy - minPy)
 
                                       const pairs: Array<{ qIdx: number; pIdx: number; dist: number }> = []
-                                      prev.forEach((q, qIdx) => {
+                                      queue.forEach((q, qIdx) => {
                                         const qx = (q.metrics.lon - minLon) / spanLon
                                         const qy = (maxLat - q.metrics.lat) / spanLat
                                         multiPolySummary.forEach((p, pIdx) => {
@@ -1592,19 +1619,65 @@ export default function App() {
                                         usedP.add(pair.pIdx)
                                       }
 
-                                      return prev.map((qItem, idx) => {
-                                        const poly = assignedQ.get(idx)
-                                        if (!poly) return qItem
-                                        return {
-                                          ...qItem,
-                                          occupancy: poly.rows,
-                                          histImages: activeItem.histImages,
+                                      // 2. Render dedicated CROPPED historical images for EACH UGM showing ONLY its own polygon!
+                                      const perUgmCropped = new Map<string, UgmQueueItem['histImages']>()
+                                      for (let qIdx = 0; qIdx < queue.length; qIdx++) {
+                                        const qItem = queue[qIdx]
+                                        const polySummary = assignedQ.get(qIdx)
+                                        if (!polySummary) continue
+                                        setBusyMessage(
+                                          `Gerando recortes exclusivos para UGM ${qItem.ugmNumber}/${qItem.ugmYear} (Área ${polySummary.polygonIndex})...`
+                                        )
+                                        const croppedImgs: UgmQueueItem['histImages'] = []
+                                        for (const yrEntry of lastMultiDetectRef.current) {
+                                          const targetPoly = yrEntry.polygons.find(
+                                            (p) => p.index === polySummary.polygonIndex
+                                          )
+                                          if (!targetPoly) continue
+                                          const bInPoly = yrEntry.buildings.filter(
+                                            (b) => b.polygonIndex === polySummary.polygonIndex
+                                          )
+                                          const row = polySummary.rows.find(
+                                            (r) => String(r.year) === String(yrEntry.img.year)
+                                          )
+                                          const croppedUrl = await renderCroppedPolygonImage(
+                                            yrEntry.img.dataUrl,
+                                            yrEntry.img.year,
+                                            targetPoly,
+                                            bInPoly,
+                                            detectMinConf,
+                                            `UGM ${qItem.ugmNumber}/${qItem.ugmYear} (Área ${polySummary.polygonIndex})`,
+                                            row ? { added: row.added, removed: row.removed } : undefined
+                                          )
+                                          croppedImgs.push({
+                                            year: yrEntry.img.year,
+                                            dataUrl: croppedUrl,
+                                            annotatedDataUrl: croppedUrl,
+                                            detectedCount: bInPoly.length,
+                                            label: `UGM_${qItem.ugmNumber}_${yrEntry.img.year}`,
+                                          })
                                         }
-                                      })
-                                    })
-                                    notify(
-                                      `Contagens dos ${multiPolySummary.length} polígonos pareadas geograficamente com os UGMs da fila!`
-                                    )
+                                        perUgmCropped.set(qItem.id, croppedImgs)
+                                      }
+
+                                      setQueue((prev) =>
+                                        prev.map((qItem, idx) => {
+                                          const poly = assignedQ.get(idx)
+                                          if (!poly) return qItem
+                                          const cropped = perUgmCropped.get(qItem.id)
+                                          return {
+                                            ...qItem,
+                                            occupancy: poly.rows,
+                                            histImages: cropped && cropped.length > 0 ? cropped : qItem.histImages,
+                                          }
+                                        })
+                                      )
+                                      notify(
+                                        `Recortes exclusivos e contagens de ${assignedQ.size} área(s) atribuídos a cada UGM!`
+                                      )
+                                    } finally {
+                                      setBusyMessage('')
+                                    }
                                   }}
                                   className="px-2.5 py-1 rounded bg-[#00897B] text-white text-[10px] font-bold hover:bg-[#007568]"
                                 >
@@ -1919,7 +1992,72 @@ export default function App() {
                           </tr>
                           <tr>
                             <td className="border border-black p-2 align-top w-[58%]">
-                              <div className="font-bold text-[11px] mb-1">MAPA 1: SITUAÇÃO</div>
+                              <div className="font-bold text-[11px] mb-1 flex flex-wrap items-center justify-between gap-1">
+                                <span>MAPA 1: SITUAÇÃO</span>
+                                <div className="flex items-center gap-1 font-normal">
+                                  <button
+                                    disabled={!!busyMessage}
+                                    onClick={async () => {
+                                      if (!runtimeRef.current || !activeItem) return
+                                      const nextZ = typeof captureZoom === 'number' ? Math.max(13, captureZoom - 1) : 16
+                                      setCaptureZoom(nextZ)
+                                      isCapturingRef.current = true
+                                      setBusyMessage(`Afastando Mapa 1 (Zoom ${nextZ})...`)
+                                      try {
+                                        const url = await recaptureSituationMapOnly(runtimeRef.current, activeItem, nextZ)
+                                        updateActiveItem((it) => ({ ...it, situationMapDataUrl: url }))
+                                      } finally {
+                                        isCapturingRef.current = false
+                                        setBusyMessage('')
+                                      }
+                                    }}
+                                    className="px-1.5 py-0.5 rounded bg-slate-100 hover:bg-slate-200 border border-slate-300 text-[9px] text-slate-700"
+                                    title="Afastar zoom do Mapa 1"
+                                  >
+                                    − Afastar
+                                  </button>
+                                  <button
+                                    disabled={!!busyMessage}
+                                    onClick={async () => {
+                                      if (!runtimeRef.current || !activeItem) return
+                                      const nextZ = typeof captureZoom === 'number' ? Math.min(20, captureZoom + 1) : 18
+                                      setCaptureZoom(nextZ)
+                                      isCapturingRef.current = true
+                                      setBusyMessage(`Aproximando Mapa 1 (Zoom ${nextZ})...`)
+                                      try {
+                                        const url = await recaptureSituationMapOnly(runtimeRef.current, activeItem, nextZ)
+                                        updateActiveItem((it) => ({ ...it, situationMapDataUrl: url }))
+                                      } finally {
+                                        isCapturingRef.current = false
+                                        setBusyMessage('')
+                                      }
+                                    }}
+                                    className="px-1.5 py-0.5 rounded bg-slate-100 hover:bg-slate-200 border border-slate-300 text-[9px] text-slate-700"
+                                    title="Aproximar zoom do Mapa 1"
+                                  >
+                                    + Aproximar
+                                  </button>
+                                  <button
+                                    disabled={!!busyMessage}
+                                    onClick={async () => {
+                                      if (!runtimeRef.current || !activeItem) return
+                                      isCapturingRef.current = true
+                                      setBusyMessage('Recapturando Mapa 1 com enquadramento atual do mapa...')
+                                      try {
+                                        const url = await recaptureSituationMapOnly(runtimeRef.current, activeItem, 'current')
+                                        updateActiveItem((it) => ({ ...it, situationMapDataUrl: url }))
+                                      } finally {
+                                        isCapturingRef.current = false
+                                        setBusyMessage('')
+                                      }
+                                    }}
+                                    className="px-1.5 py-0.5 rounded bg-sky-100 hover:bg-sky-200 border border-sky-300 text-[9px] text-[#0F3D5E] font-semibold"
+                                    title="Usar o enquadramento/zoom atual do mapa à esquerda"
+                                  >
+                                    Usar Vista Atual
+                                  </button>
+                                </div>
+                              </div>
                               <div className="border border-slate-300 bg-slate-100 h-56 flex items-center justify-center overflow-hidden mb-2">
                                 {activeItem.situationMapDataUrl ? (
                                   <img
