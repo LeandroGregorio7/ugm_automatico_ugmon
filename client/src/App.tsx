@@ -25,6 +25,7 @@ import {
   UploadCloud,
   X,
 } from 'lucide-react'
+import ImageAnnotationEditor from '@/components/ImageAnnotationEditor'
 import {
   DEFAULT_PORTAL_SETTINGS,
   captureNativeLayerMaps,
@@ -137,7 +138,6 @@ export default function App() {
     Array<{ polygonIndex: number; cx: number; cy: number; rows: TemporalCountRow[] }>
   >([])
   const [inspectorIdx, setInspectorIdx] = useState<number | null>(null)
-  const [inspectorZoom, setInspectorZoom] = useState<number>(150)
 
   const activeItem = useMemo(
     () => queue.find((item) => item.id === activeId) || null,
@@ -179,7 +179,7 @@ export default function App() {
       reg: batchReg,
       introText: `Trata-se de estudo técnico da área localizada no endereço ${address}, conforme processo SEI ${batchSei}, considerando a poligonal/coordenadas analisadas no WebMap oficial da UGMON/DF Legal.`,
       conclusionText:
-        'Ressalta-se que as imagens de satélite utilizadas podem conter deslocamentos e/ou imprecisões geolocacionais. Portanto, é recomendável que essas informações sejam complementadas com dados obtidos em vistoria de campo.',
+        'Com base na série temporal, foram detectadas [N] edificações no último ano analisado, observando-se [descrever eventuais adições, remoções ou manutenção da ocupação ao longo do período], permanecendo assim até a data presente.\nCom relação à identificação das edificações, informa-se que as detecções automáticas constituem aproximações obtidas por análise espectral/morfológica de imagens de satélite (Google Earth Pro) sem precisão cartográfica, devendo ser confirmadas em vistoria de campo. Dado o lapso temporal entre a última imagem disponível e a data do relatório, é possível haver novas edificações em campo.\nRessalta-se que as imagens de satélite utilizadas podem conter deslocamentos e/ou imprecisões geolocacionais. Portanto, é recomendável que essas informações sejam complementadas com dados obtidos em vistoria de campo.',
       analyzed: false,
       interferences: [],
       situationMapDataUrl: '',
@@ -582,12 +582,13 @@ export default function App() {
 
       const last = temporalRows[temporalRows.length - 1]
       const prev = temporalRows[temporalRows.length - 2]
-      const dynamicNote =
-        last && prev
-          ? `Com base na série temporal (${temporalRows[0].year}–${last.year}), foram detectadas ${last.total} edificações no último ano analisado (+${last.added} nova(s) e -${last.removed} removida(s) em relação a ${prev.year}).\n`
-          : ''
+      const startYr = temporalRows[0]?.year ?? 2018
+      const endYr = last?.year ?? 2026
+      const endTotal = last?.total ?? 0
+      const dynamicNote = `Com base na série temporal (${startYr}–${endYr}), foram detectadas ${endTotal} edificações no último ano analisado (${endYr}), observando-se [descrever eventuais adições, remoções ou manutenção da ocupação ao longo do período], permanecendo assim até a data presente.\n`
       const methodNote =
-        'Com relação à identificação das edificações, informa-se que as detecções automáticas constituem aproximações obtidas por análise espectral/morfológica de imagens de satélite (Google Earth Pro) sem precisão cartográfica, devendo ser confirmadas em vistoria de campo.'
+        'Com relação à identificação das edificações, informa-se que as detecções automáticas constituem aproximações obtidas por análise espectral/morfológica de imagens de satélite (Google Earth Pro) sem precisão cartográfica, devendo ser confirmadas em vistoria de campo. Dado o lapso temporal entre a última imagem disponível e a data do relatório, é possível haver novas edificações em campo.\n' +
+        'Ressalta-se que as imagens de satélite utilizadas podem conter deslocamentos e/ou imprecisões geolocacionais. Portanto, é recomendável que essas informações sejam complementadas com dados obtidos em vistoria de campo.'
 
       updateActiveItem((it) => ({
         ...it,
@@ -1410,7 +1411,7 @@ export default function App() {
                                 alt={img.label}
                                 onClick={() => {
                                   setInspectorIdx(idx)
-                                  setInspectorZoom(150)
+                                  
                                 }}
                                 title="Clique para ampliar e conferir as detecções"
                                 className="w-full h-24 object-cover cursor-zoom-in hover:opacity-90"
@@ -2247,7 +2248,7 @@ export default function App() {
                                       <button
                                         onClick={() => {
                                           setInspectorIdx(origIdx >= 0 ? origIdx : idx)
-                                          setInspectorZoom(150)
+                                          
                                         }}
                                         className="bg-white/90 text-[#0F3D5E] px-1.5 py-0.5 rounded text-[9px] font-semibold"
                                       >
@@ -2272,7 +2273,7 @@ export default function App() {
                                     alt={img.label}
                                     onClick={() => {
                                       setInspectorIdx(origIdx >= 0 ? origIdx : idx)
-                                      setInspectorZoom(150)
+                                      
                                     }}
                                     className="w-full h-48 object-contain bg-black cursor-zoom-in"
                                   />
@@ -2684,73 +2685,50 @@ export default function App() {
         </div>
       )}
 
-      {/* JANELA AUXILIAR DE INSPEÇÃO AMPLIADA COM LUPA */}
+      {/* JANELA AUXILIAR DE INSPEÇÃO E DESENHO MANUAL EM TELA */}
       {inspectorIdx !== null && activeItem && activeItem.histImages[inspectorIdx] && (() => {
         const curImg = activeItem.histImages[inspectorIdx]
         const curRow = activeItem.occupancy.find((r) => String(r.year) === String(curImg.year))
         return (
-          <div
-            onClick={() => setInspectorIdx(null)}
-            className="fixed inset-0 z-50 bg-slate-900/85 backdrop-blur-sm flex items-center justify-center p-3"
-          >
-            <div
-              onClick={(e) => e.stopPropagation()}
-              className="bg-white rounded-xl max-w-6xl w-full h-[90vh] flex flex-col overflow-hidden shadow-2xl border border-slate-300"
-            >
-              <div className="bg-[#0F3D5E] text-white px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
-                <div className="font-bold flex items-center gap-2">
-                  <span>Inspeção de Contagem — Ano {curImg.year}</span>
-                  {curRow && (
-                    <span className="bg-white/15 px-2 py-0.5 rounded text-amber-300">
-                      Total: {curRow.total} | +{curRow.added} Novas | -{curRow.removed} Removidas
-                    </span>
-                  )}
-                </div>
-                <div className="flex items-center gap-1.5">
-                  {[100, 150, 200, 300].map((z) => (
-                    <button
-                      key={z}
-                      onClick={() => setInspectorZoom(z)}
-                      className={`px-2 py-0.5 rounded text-[11px] font-semibold ${
-                        inspectorZoom === z ? 'bg-[#0079C1] text-white' : 'bg-white/10 hover:bg-white/20'
-                      }`}
-                    >
-                      {z}%
-                    </button>
-                  ))}
-                  <button
-                    disabled={inspectorIdx <= 0}
-                    onClick={() => setInspectorIdx((i) => (i !== null && i > 0 ? i - 1 : i))}
-                    className="ml-2 px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 disabled:opacity-40"
-                  >
-                    ← Anterior
-                  </button>
-                  <button
-                    disabled={inspectorIdx >= activeItem.histImages.length - 1}
-                    onClick={() =>
-                      setInspectorIdx((i) =>
-                        i !== null && i < activeItem.histImages.length - 1 ? i + 1 : i
-                      )
-                    }
-                    className="px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 disabled:opacity-40"
-                  >
-                    Próximo →
-                  </button>
-                  <button onClick={() => setInspectorIdx(null)} className="ml-2 hover:text-amber-300">
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
-              </div>
-              <div className="flex-1 overflow-auto bg-slate-950 p-4 flex items-start justify-start">
-                <img
-                  src={curImg.annotatedDataUrl || curImg.dataUrl}
-                  alt={curImg.label}
-                  style={{ width: `${inspectorZoom}%`, maxWidth: 'none' }}
-                  className="mx-auto rounded shadow-lg"
-                />
-              </div>
-            </div>
-          </div>
+          <ImageAnnotationEditor
+            imageUrl={curImg.annotatedDataUrl || curImg.dataUrl}
+            title={`Inspeção e Desenho Manual — Ano ${curImg.year}`}
+            statsBadge={
+              curRow
+                ? `Total: ${curRow.total} | +${curRow.added} Novas | -${curRow.removed} Removidas`
+                : undefined
+            }
+            hasPrev={inspectorIdx > 0}
+            hasNext={inspectorIdx < activeItem.histImages.length - 1}
+            onPrev={() => setInspectorIdx((i) => (i !== null && i > 0 ? i - 1 : i))}
+            onNext={() =>
+              setInspectorIdx((i) =>
+                i !== null && i < activeItem.histImages.length - 1 ? i + 1 : i
+              )
+            }
+            onApply={(mergedUrl, addedCount) => {
+              const targetIdx = inspectorIdx
+              updateActiveItem((it) => ({
+                ...it,
+                histImages: it.histImages.map((h, i) =>
+                  i === targetIdx
+                    ? {
+                        ...h,
+                        annotatedDataUrl: mergedUrl,
+                        detectedCount: (h.detectedCount ?? 0) + addedCount,
+                      }
+                    : h
+                ),
+              }))
+              notify(
+                addedCount > 0
+                  ? `Anotações manuais (+${addedCount}) aplicadas à imagem de ${curImg.year} no relatório!`
+                  : `Imagem de ${curImg.year} atualizada no relatório!`
+              )
+              setInspectorIdx(null)
+            }}
+            onClose={() => setInspectorIdx(null)}
+          />
         )
       })()}
 
