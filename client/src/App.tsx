@@ -1999,7 +1999,8 @@ export default function App() {
                                     disabled={!!busyMessage}
                                     onClick={async () => {
                                       if (!runtimeRef.current || !activeItem) return
-                                      const nextZ = typeof captureZoom === 'number' ? Math.max(13, captureZoom - 1) : 16
+                                      const curZ = typeof captureZoom === 'number' ? captureZoom : Math.round(runtimeRef.current.view.zoom || 17)
+                                      const nextZ = Math.max(13, curZ - 1)
                                       setCaptureZoom(nextZ)
                                       isCapturingRef.current = true
                                       setBusyMessage(`Afastando Mapa 1 (Zoom ${nextZ})...`)
@@ -2020,7 +2021,8 @@ export default function App() {
                                     disabled={!!busyMessage}
                                     onClick={async () => {
                                       if (!runtimeRef.current || !activeItem) return
-                                      const nextZ = typeof captureZoom === 'number' ? Math.min(20, captureZoom + 1) : 18
+                                      const curZ = typeof captureZoom === 'number' ? captureZoom : Math.round(runtimeRef.current.view.zoom || 17)
+                                      const nextZ = Math.min(20, curZ + 1)
                                       setCaptureZoom(nextZ)
                                       isCapturingRef.current = true
                                       setBusyMessage(`Aproximando Mapa 1 (Zoom ${nextZ})...`)
