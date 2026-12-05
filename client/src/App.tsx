@@ -675,7 +675,7 @@ export default function App() {
             minRectangularity: detectMinRect,
             minEdgeContrast: detectMinEdge,
             enabledColors: detectColors,
-            borderColor: detectBorderColor,
+            borderColor: borderMaskColor,
             referencePolygons: refPolygons,
           },
           (statusMsg) => setBusyMessage(statusMsg)
