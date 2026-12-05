@@ -26,6 +26,7 @@ import {
   X,
 } from 'lucide-react'
 import ImageAnnotationEditor, { renderCompositeAnnotatedImage } from '@/components/ImageAnnotationEditor'
+import { detectBuildingsWithSam } from '@/lib/sam-detector'
 import {
   DEFAULT_PORTAL_SETTINGS,
   captureNativeLayerMaps,
@@ -182,7 +183,7 @@ export default function App() {
       author: batchAuthor,
       role: 'Analista de planejamento urbano e infraestrutura/Assessor UGMON',
       reg: batchReg,
-      introText: `Trata-se de estudo técnico da área localizada no endereço ${address}, conforme processo SEI ${batchSei}, considerando a poligonal/coordenadas analisadas no WebMap oficial da UGMON/DF Legal.`,
+      introText: `Trata-se de estudo técnico da área localizada no endereço ${address}, conforme processo SEI ${batchSei}, considerando a poligonal/coordenadas analisadas no portal Monitora/DF.`,
       conclusionText:
         'Com base na série temporal, foram detectadas [N] edificações no último ano analisado, observando-se [descrever eventuais adições, remoções ou manutenção da ocupação ao longo do período], permanecendo assim até a data presente.\nCom relação à identificação das edificações, informa-se que as detecções automáticas constituem aproximações obtidas por análise espectral/morfológica de imagens de satélite (Google Earth Pro) sem precisão cartográfica, devendo ser confirmadas em vistoria de campo. Dado o lapso temporal entre a última imagem disponível e a data do relatório, é possível haver novas edificações em campo.\nRessalta-se que as imagens de satélite utilizadas podem conter deslocamentos e/ou imprecisões geolocacionais. Portanto, é recomendável que essas informações sejam complementadas com dados obtidos em vistoria de campo.',
       analyzed: false,
@@ -641,6 +642,123 @@ export default function App() {
       }
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Erro na detecção automática.')
+    } finally {
+      setBusyMessage('')
+    }
+  }
+
+  const handleSamDetectBuildings = async () => {
+    if (!activeItem || activeItem.histImages.length === 0) {
+      notify('Envie ao menos 1 imagem histórica (Google Earth Pro) antes de segmentar com IA.')
+      return
+    }
+    setBusyMessage('Inicializando SlimSAM (IA no navegador)...')
+    try {
+      const sortedImgs = [...activeItem.histImages].sort(
+        (a, b) => (parseInt(a.year, 10) || 0) - (parseInt(b.year, 10) || 0)
+      )
+      const rawPerImg: Array<{
+        img: (typeof sortedImgs)[number]
+        buildings: Awaited<ReturnType<typeof detectBuildingsWithSam>>['buildings']
+        polygons: DrawnPolygonRegion[]
+      }> = []
+      let refPolygons: DrawnPolygonRegion[] | undefined
+
+      for (const img of sortedImgs) {
+        const res = await detectBuildingsWithSam(
+          img.dataUrl,
+          img.year,
+          {
+            ...DEFAULT_DETECTION_OPTIONS,
+            minConfidence: detectMinConf,
+            minAreaPx: detectMinArea,
+            minRectangularity: detectMinRect,
+            minEdgeContrast: detectMinEdge,
+            enabledColors: detectColors,
+            borderColor: detectBorderColor,
+            referencePolygons: refPolygons,
+          },
+          (statusMsg) => setBusyMessage(statusMsg)
+        )
+        if (!refPolygons && res.polygons.length > 0) refPolygons = res.polygons
+        rawPerImg.push({ img, buildings: res.buildings, polygons: res.polygons })
+      }
+
+      const yearlyDetections = rawPerImg
+        .map((e) => ({ year: parseInt(e.img.year, 10), buildings: e.buildings }))
+        .filter((x) => !Number.isNaN(x.year))
+      const temporalRows = computeTemporalChanges(yearlyDetections)
+
+      const updatedImages = []
+      for (const entry of rawPerImg) {
+        const row = temporalRows.find((r) => String(r.year) === String(entry.img.year))
+        const annotatedDataUrl = await renderAnnotatedDetectionImage(
+          entry.img.dataUrl,
+          entry.img.year,
+          entry.buildings,
+          detectMinConf,
+          row ? { added: row.added, removed: row.removed } : undefined,
+          entry.polygons
+        )
+        const cleanBgDataUrl = await renderCleanBackgroundImage(entry.img.dataUrl, entry.polygons)
+        updatedImages.push({
+          ...entry.img,
+          annotatedDataUrl,
+          cleanBgDataUrl,
+          autoBoxes: entry.buildings.map((b) => ({
+            x: b.x,
+            y: b.y,
+            w: b.w,
+            h: b.h,
+            confidence: b.confidence,
+            polygon: b.polygon,
+          })),
+          detectedCount: entry.buildings.length,
+        })
+      }
+
+      const last = temporalRows[temporalRows.length - 1]
+      const startYr = temporalRows[0]?.year ?? 2018
+      const endYr = last?.year ?? 2026
+      const endTotal = last?.total ?? 0
+      const dynamicNote = `Com base na série temporal (${startYr}–${endYr}), foram detectadas ${endTotal} edificações no último ano analisado (${endYr}), observando-se [descrever eventuais adições, remoções ou manutenção da ocupação ao longo do período], permanecendo assim até a data presente.\n`
+      const methodNote =
+        'Com relação à identificação das edificações, informa-se que as detecções automáticas constituem aproximações obtidas por análise espectral/morfológica e segmentação por IA (SlimSAM) de imagens de satélite (Google Earth Pro) sem precisão cartográfica, devendo ser confirmadas em vistoria de campo. Dado o lapso temporal entre a última imagem disponível e a data do relatório, é possível haver novas edificações em campo.\n' +
+        'Ressalta-se que as imagens de satélite utilizadas podem conter deslocamentos e/ou imprecisões geolocacionais. Portanto, é recomendável que essas informações sejam complementadas com dados obtidos em vistoria de campo.'
+
+      updateActiveItem((it) => ({
+        ...it,
+        histImages: updatedImages,
+        occupancy: temporalRows.length > 0 ? temporalRows : it.occupancy,
+        conclusionText: `${dynamicNote}${methodNote}`,
+      }))
+      lastMultiDetectRef.current = rawPerImg
+      const maxPolyIdx = Math.max(0, ...rawPerImg.flatMap((e) => e.polygons.map((p) => p.index)))
+      if (maxPolyIdx >= 2) {
+        const summaries: Array<{ polygonIndex: number; cx: number; cy: number; rows: TemporalCountRow[] }> = []
+        for (let pIdx = 1; pIdx <= maxPolyIdx; pIdx++) {
+          const yearlyForPoly = rawPerImg
+            .map((e) => ({
+              year: parseInt(e.img.year, 10),
+              buildings: e.buildings.filter((b) => b.polygonIndex === pIdx),
+            }))
+            .filter((x) => !Number.isNaN(x.year))
+          const refP = refPolygons?.find((p) => p.index === pIdx)
+          summaries.push({
+            polygonIndex: pIdx,
+            cx: refP?.cx ?? 0.5,
+            cy: refP?.cy ?? 0.5,
+            rows: computeTemporalChanges(yearlyForPoly),
+          })
+        }
+        setMultiPolySummary(summaries)
+        notify(`SlimSAM concluído em ${maxPolyIdx} polígonos! Você pode distribuir para a fila.`)
+      } else {
+        setMultiPolySummary([])
+        notify(`SlimSAM concluído! ${temporalRows.length} ano(s) segmentados com IA.`)
+      }
+    } catch (err) {
+      notify(err instanceof Error ? `Erro SlimSAM: ${err.message}` : 'Erro na segmentação SlimSAM.')
     } finally {
       setBusyMessage('')
     }
@@ -1490,7 +1608,15 @@ export default function App() {
                                 disabled={!!busyMessage}
                                 className="inline-flex items-center gap-1 px-3 py-1.5 rounded text-xs font-semibold bg-[#0079C1] text-white hover:bg-[#0066a3] disabled:opacity-50 shadow-sm"
                               >
-                                <Sparkles className="w-3.5 h-3.5" /> Detectar & Quantificar
+                                <Sparkles className="w-3.5 h-3.5" /> Detectar Rápido
+                              </button>
+                              <button
+                                onClick={() => void handleSamDetectBuildings()}
+                                disabled={!!busyMessage}
+                                title="Segmentação neural SlimSAM no navegador (1º uso baixa ~40MB em cache local; ideal para galpões e telhados grandes)"
+                                className="inline-flex items-center gap-1 px-3 py-1.5 rounded text-xs font-semibold bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50 shadow-sm"
+                              >
+                                <Sparkles className="w-3.5 h-3.5" /> Segmentar IA (SAM)
                               </button>
                             </div>
                           </div>
