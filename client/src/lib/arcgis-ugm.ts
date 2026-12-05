@@ -478,27 +478,42 @@ function resolveLegendFromRenderer(
   }
 
   if (renderer.type === 'unique-value' && Array.isArray(renderer.uniqueValueInfos)) {
-    const field = renderer.field as string | undefined
-    const rawVal = getAttrInsensitive(field)
-    const normVal = String(rawVal ?? '').trim().toLowerCase()
-    const match = renderer.uniqueValueInfos.find(
-      (info: any) => String(info.value ?? '').trim().toLowerCase() === normVal
+    const fields = [renderer.field, renderer.field2, renderer.field3].filter(Boolean) as string[]
+    const delim = String(renderer.fieldDelimiter || ',')
+    const composedRaw = fields.map((fn) => String(getAttrInsensitive(fn) ?? '').trim()).filter(Boolean).join(delim)
+    const normVal = composedRaw.trim().toLowerCase()
+
+    const attrValuesNorm = Object.values(attrs)
+      .filter((v) => v !== null && v !== undefined && String(v).trim() !== '')
+      .map((v) => String(v).trim().toLowerCase())
+
+    let match = renderer.uniqueValueInfos.find(
+      (info: any) => normVal !== '' && String(info.value ?? '').trim().toLowerCase() === normVal
     )
-    const allItems = renderer.uniqueValueInfos.slice(0, 8).map((info: any) => {
-      const c = extractSymbolColors(info.symbol)
-      const isHit = String(info.value ?? '').trim().toLowerCase() === normVal
-      return { color: c.fill, outlineColor: c.outline, label: info.label || String(info.value || ''), isMatched: isHit }
-    })
+    if (!match) {
+      match = renderer.uniqueValueInfos.find((info: any) => {
+        const iv = String(info.value ?? '').trim().toLowerCase()
+        const il = String(info.label ?? '').trim().toLowerCase()
+        return (iv && attrValuesNorm.includes(iv)) || (il && attrValuesNorm.includes(il))
+      })
+    }
+    if (!match) {
+      match = renderer.uniqueValueInfos.find((info: any) => {
+        const iv = String(info.value ?? '').trim().toLowerCase()
+        const il = String(info.label ?? '').trim().toLowerCase()
+        return attrValuesNorm.some((av) => av.length >= 4 && ((iv && iv.includes(av)) || (il && il.includes(av))))
+      })
+    }
+
     if (match) {
       const { fill, outline } = extractSymbolColors(match.symbol)
       const lbl = match.label || String(match.value || layer.title || '')
       const matchedItem = { color: fill, outlineColor: outline, label: lbl, isMatched: true }
-      const others = allItems.filter((it: any) => !it.isMatched).slice(0, 5)
       return {
         legendColor: fill,
         legendOutlineColor: outline,
         legendLabel: lbl,
-        legendItems: [matchedItem, ...others],
+        legendItems: [matchedItem],
       }
     }
     if (renderer.defaultSymbol) {
@@ -508,7 +523,7 @@ function resolveLegendFromRenderer(
         legendColor: fill,
         legendOutlineColor: outline,
         legendLabel: lbl,
-        legendItems: [{ color: fill, outlineColor: outline, label: lbl, isMatched: true }, ...allItems.slice(0, 5)],
+        legendItems: [{ color: fill, outlineColor: outline, label: lbl, isMatched: true }],
       }
     }
   }
@@ -542,6 +557,7 @@ function summarizeAttributes(
   finding: string
   detail: string
   cleanAttributes: Array<{ key: string; value: string }>
+  resolvedClassLabel: string
 } {
   const skip = [
     'objectid', 'fid', 'gid', 'id', 'globalid', 'shape',
@@ -562,10 +578,12 @@ function summarizeAttributes(
       !skip.some((s) => s.length > 3 && k.toLowerCase().includes(s))
   )
 
-  const isJudicialLayer =
-    layerTitle.toLowerCase().includes('judicial') || layerTitle.toLowerCase().includes('judiciais')
+  const titleLow = layerTitle.toLowerCase()
+  const isJudicialLayer = titleLow.includes('judicial') || titleLow.includes('judiciais')
+  const isPdotLayer = titleLow.includes('pdot') || (titleLow.includes('zoneamento') && !titleLow.includes('apa') && !titleLow.includes('parque'))
 
   let finding = ''
+  let resolvedClassLabel = ''
   if (isJudicialLayer) {
     const cnjEntry = entries.find(([k]) => {
       const kl = k.toLowerCase()
@@ -580,28 +598,70 @@ function summarizeAttributes(
       if (fallback) parts.push(String(fallback[1]).trim())
     }
     finding = parts.length > 0 ? `Incide em ${layerTitle} — ${parts.join(' | ')}` : `Incide em ${layerTitle}`
-  } else {
-    const bestValues = preferred
-      .map((p) => entries.find(([k]) => k.toLowerCase() === p || k.toLowerCase().includes(p)))
-      .filter((x): x is [string, unknown] => Boolean(x))
-      .slice(0, 2)
-      .map(([, v]) => String(v).trim())
+  } else if (isPdotLayer) {
+    const macroEntry = entries.find(([k]) => k.toLowerCase().includes('macrozona'))
+    const zonaEntry = entries.find(([k]) => {
+      const kl = k.toLowerCase()
+      return (
+        (kl.includes('zona') && !kl.includes('macrozona') && !kl.includes('subzona')) ||
+        kl === 'nom_nome' ||
+        kl.includes('classe')
+      )
+    })
+    const subzonaEntry = entries.find(([k]) => k.toLowerCase().includes('subzona'))
+    const siglaEntry = entries.find(([k]) => k.toLowerCase().includes('sigla') || k.toLowerCase() === 'sig_sigla')
 
-    const uniqueBest = Array.from(new Set(bestValues))
+    const macroVal = macroEntry ? String(macroEntry[1]).trim() : ''
+    const zonaVal = zonaEntry ? String(zonaEntry[1]).trim() : (legendLabel && legendLabel !== layerTitle ? legendLabel.trim() : '')
+    const subzonaVal = subzonaEntry ? String(subzonaEntry[1]).trim() : ''
+    const siglaVal = siglaEntry ? String(siglaEntry[1]).trim() : ''
+
+    const parts: string[] = []
+    if (macroVal) parts.push(macroVal)
+    if (zonaVal && zonaVal.toLowerCase() !== macroVal.toLowerCase()) parts.push(zonaVal)
+    if (subzonaVal && !parts.some((p) => p.toLowerCase() === subzonaVal.toLowerCase())) parts.push(subzonaVal)
+
+    let pdotText = parts.join(' — ')
+    if (siglaVal && !pdotText.toLowerCase().includes(siglaVal.toLowerCase())) {
+      pdotText = pdotText ? `${pdotText} (${siglaVal})` : siglaVal
+    }
+    resolvedClassLabel = pdotText
+    finding = pdotText ? `Incide em ${layerTitle}: ${pdotText}` : `Incide em ${layerTitle}`
+  } else {
+    const bestValues: string[] = []
+    const usedKeys = new Set<string>()
+    for (const p of preferred) {
+      const hit = entries.find(([k]) => {
+        if (usedKeys.has(k)) return false
+        const kl = k.toLowerCase()
+        if (p === 'zona' && (kl.includes('macrozona') || kl.includes('subzona'))) return false
+        return kl === p || kl.includes(p)
+      })
+      if (hit) {
+        usedKeys.add(hit[0])
+        const v = String(hit[1]).trim()
+        if (v && !bestValues.some((b) => b.toLowerCase() === v.toLowerCase())) {
+          bestValues.push(v)
+        }
+      }
+      if (bestValues.length >= 2) break
+    }
+
     const label =
-      uniqueBest.length > 0
-        ? uniqueBest.join(' — ')
+      bestValues.length > 0
+        ? bestValues.join(' — ')
         : legendLabel && legendLabel !== layerTitle
         ? legendLabel
         : entries[0]?.[1]
         ? String(entries[0][1]).trim()
         : ''
 
+    resolvedClassLabel = label
     finding = label ? `Incide em ${layerTitle}: ${label}` : `Incide em ${layerTitle}`
   }
   const cleanAttributes = entries.slice(0, 8).map(([key, v]) => ({ key, value: String(v).trim() }))
   const detail = cleanAttributes.map((a) => `${a.key}: ${a.value}`).join(' | ')
-  return { finding, detail, cleanAttributes }
+  return { finding, detail, cleanAttributes, resolvedClassLabel }
 }
 
 export async function runSpatialInterference(
@@ -630,11 +690,27 @@ export async function runSpatialInterference(
           const firstAttrs = (res.features[0].attributes || {}) as Record<string, unknown>
           const { legendColor, legendOutlineColor, legendLabel, legendItems } = resolveLegendFromRenderer(item.layer, firstAttrs)
           const isJudicial = item.title.toLowerCase().includes('judicial') || item.title.toLowerCase().includes('judiciais')
-          const { finding, detail, cleanAttributes } = summarizeAttributes(
+          const { finding, detail, cleanAttributes, resolvedClassLabel } = summarizeAttributes(
             firstAttrs,
             item.title,
             legendLabel
           )
+          const finalLegendLabel = resolvedClassLabel || legendLabel
+          const finalLegendItems =
+            legendItems && legendItems.length > 0
+              ? legendItems.map((li, idx) =>
+                  idx === 0 && resolvedClassLabel
+                    ? { ...li, label: resolvedClassLabel, isMatched: true }
+                    : li
+                )
+              : [
+                  {
+                    color: legendColor,
+                    outlineColor: legendOutlineColor,
+                    label: finalLegendLabel || item.title,
+                    isMatched: true,
+                  },
+                ]
           results.push({
             id: uid('inf'),
             layerId: item.id,
@@ -645,8 +721,8 @@ export async function runSpatialInterference(
             attributes: cleanAttributes,
             legendColor,
             legendOutlineColor,
-            legendLabel,
-            legendItems,
+            legendLabel: finalLegendLabel,
+            legendItems: finalLegendItems,
             isJudicial,
             featureCount: res.features.length,
             source: `Monitora-DF / ${item.groupTitle}`,
@@ -848,11 +924,11 @@ async function compositeLegendCard(
               },
             ]
 
-      const cardW = Math.min(340, Math.round(img.width * 0.32))
+      const cardW = Math.min(410, Math.round(img.width * 0.42))
       ctx.font = '12px Arial, sans-serif'
       const wrappedItems = items.map((it) => ({
         ...it,
-        lines: wrapText(it.label || inf.layerName, cardW - 52, 2),
+        lines: wrapText(it.label || inf.layerName, cardW - 52, 3),
       }))
       const totalLabelLines = wrappedItems.reduce((acc, it) => acc + it.lines.length, 0)
       const cardH = Math.min(img.height - 28, 42 + totalLabelLines * 16 + wrappedItems.length * 8 + 8)

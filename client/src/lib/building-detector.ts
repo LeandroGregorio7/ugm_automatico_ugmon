@@ -14,6 +14,7 @@ export interface DetectedBuilding {
   roofType: 'branco' | 'cinza' | 'laranja'
   confidence: number
   polygonIndex?: number // 1-based when border mask mode is active
+  polygon: Array<{ x: number; y: number }> // segmented roof contour in target canvas px
 }
 
 export interface DrawnPolygonRegion {
@@ -423,28 +424,188 @@ function scoreRoofPixel(
   const [h, s, v] = rgbToHsv(r, g, b)
   const exg = (2 * g - r - b) / 255
 
-  // Strong vegetation & shadow rejection
-  if (exg > 0.09 || (h >= 56 && h <= 170 && s > 0.20)) return { score: 0, roofType: null }
-  if (v < 0.30) return { score: 0, roofType: null }
+  // Strong vegetation & deep shadow rejection
+  if (exg > 0.08 || (h >= 58 && h <= 168 && s > 0.19)) return { score: 0, roofType: null }
+  if (v < 0.27) return { score: 0, roofType: null }
+  // Reject dull brownish/yellowish bare Cerrado soil
+  if (h >= 29 && h <= 56 && s > 0.22 && v < 0.65) return { score: 0, roofType: null }
 
-  // 1. TELHADO BRANCO / METÁLICO (high brightness, very low saturation)
-  if (v >= 0.70 && s <= 0.16) {
-    return { score: Math.min(1, 0.76 + (v - 0.70) * 0.8), roofType: 'branco' }
+  // 1. TELHADO BRANCO / METÁLICO (high brightness, low saturation)
+  if (v >= 0.66 && s <= 0.20) {
+    return { score: Math.min(1, 0.76 + (v - 0.66) * 0.7), roofType: 'branco' }
   }
 
-  // 2. TELHADO CINZA / FIBROCIMENTO / LAJE (strictly neutral low-saturation gray — rejects brown/tan Cerrado soil!)
+  // 2. TELHADO CINZA / FIBROCIMENTO / LAJE / GALPÃO (neutral gray including weathered roofs)
   const maxChannelDiff = Math.max(Math.abs(r - g), Math.abs(g - b), Math.abs(r - b))
-  if (v >= 0.36 && v <= 0.80 && s <= 0.17 && maxChannelDiff <= 28) {
-    return { score: Math.min(1, 0.62 + (0.14 - s) * 1.4), roofType: 'cinza' }
+  if (v >= 0.29 && v <= 0.84 && s <= 0.21 && maxChannelDiff <= 36 && exg <= 0.05) {
+    return { score: Math.min(1, 0.62 + (0.18 - s) * 1.15), roofType: 'cinza' }
   }
 
-  // 3. TELHADO LARANJA / CERÂMICA (distinct warm terracotta orange, NOT dull brownish dirt!)
-  // Real ceramic roofs in Brasília have Hue 8..27°, S 0.28..0.78, V 0.42..0.88, and strong R-G & G-B separation
-  if (h >= 7 && h <= 27 && s >= 0.28 && s <= 0.78 && v >= 0.42 && v <= 0.88 && r - g >= 18 && g - b >= 10) {
+  // 3. TELHADO LARANJA / CERÂMICA / TERRACOTA
+  if (h >= 5 && h <= 28 && s >= 0.24 && s <= 0.82 && v >= 0.36 && v <= 0.90 && r - g >= 14 && g - b >= 6) {
     return { score: Math.min(1, 0.64 + ((r - g) / 255) * 0.48), roofType: 'laranja' }
   }
 
   return { score: 0, roofType: null }
+}
+
+/**
+ * Douglas-Peucker polygon simplification for clean architectural roof contours.
+ */
+function simplifyPolygon(pts: Array<{ x: number; y: number }>, epsilon: number): Array<{ x: number; y: number }> {
+  if (pts.length <= 4) return pts
+  const sqDistToSeg = (p: { x: number; y: number }, a: { x: number; y: number }, b: { x: number; y: number }) => {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    if (dx !== 0 || dy !== 0) {
+      const t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / (dx * dx + dy * dy)
+      if (t > 1) { a = b } else if (t > 0) { a = { x: a.x + dx * t, y: a.y + dy * t } }
+    }
+    dx = p.x - a.x
+    dy = p.y - a.y
+    return dx * dx + dy * dy
+  }
+  const epsSq = epsilon * epsilon
+  const recurse = (arr: Array<{ x: number; y: number }>): Array<{ x: number; y: number }> => {
+    let maxD = 0
+    let idx = 0
+    const first = arr[0]
+    const last = arr[arr.length - 1]
+    for (let i = 1; i < arr.length - 1; i++) {
+      const d = sqDistToSeg(arr[i], first, last)
+      if (d > maxD) {
+        maxD = d
+        idx = i
+      }
+    }
+    if (maxD > epsSq) {
+      const left = recurse(arr.slice(0, idx + 1))
+      const right = recurse(arr.slice(idx))
+      return left.slice(0, -1).concat(right)
+    }
+    return [first, last]
+  }
+  const simplified = recurse([...pts, pts[0]])
+  if (simplified.length > 1) simplified.pop()
+  return simplified.length >= 3 ? simplified : pts
+}
+
+/**
+ * Extracts exact outer boundary polygon of a connected roof component using Moore-Neighbor tracing
+ * + Douglas-Peucker simplification (gives real rotated/L-shaped roof silhouettes, never clunky BBoxes!).
+ */
+function extractComponentPolygon(
+  xs: number[],
+  ys: number[],
+  minX: number,
+  minY: number,
+  maxX: number,
+  maxY: number
+): Array<{ x: number; y: number }> {
+  const bw = maxX - minX + 1
+  const bh = maxY - minY + 1
+  const gw = bw + 2
+  const gh = bh + 2
+  const grid = new Uint8Array(gw * gh)
+
+  let startX = -1
+  let startY = -1
+  for (let i = 0; i < xs.length; i++) {
+    const lx = xs[i] - minX + 1
+    const ly = ys[i] - minY + 1
+    grid[ly * gw + lx] = 1
+    if (startY === -1 || ly < startY || (ly === startY && lx < startX)) {
+      startX = lx
+      startY = ly
+    }
+  }
+
+  const dx = [-1, -1, 0, 1, 1, 1, 0, -1]
+  const dy = [0, -1, -1, -1, 0, 1, 1, 1]
+
+  const contour: Array<{ x: number; y: number }> = []
+  let cx = startX
+  let cy = startY
+  let backDir = 0
+  const maxSteps = Math.min(4000, xs.length * 4 + 32)
+
+  for (let step = 0; step < maxSteps; step++) {
+    contour.push({ x: cx - 1 + minX, y: cy - 1 + minY })
+    let found = false
+    for (let k = 1; k <= 8; k++) {
+      const dir = (backDir + k) & 7
+      const nx = cx + dx[dir]
+      const ny = cy + dy[dir]
+      if (nx >= 0 && nx < gw && ny >= 0 && ny < gh && grid[ny * gw + nx] === 1) {
+        cx = nx
+        cy = ny
+        backDir = (dir + 4) & 7
+        found = true
+        break
+      }
+    }
+    if (!found || (cx === startX && cy === startY && step > 1)) break
+  }
+
+  if (contour.length >= 4) {
+    const eps = Math.max(1.1, Math.min(2.4, Math.sqrt(xs.length) * 0.065))
+    const simp = simplifyPolygon(contour, eps)
+    if (simp.length >= 3) return simp
+  }
+
+  return [
+    { x: minX, y: minY },
+    { x: maxX, y: minY },
+    { x: maxX, y: maxY },
+    { x: minX, y: maxY },
+  ]
+}
+
+/**
+ * Draws a segmented roof polygon with translucent fill, crisp contour stroke, and confidence badge right beside it.
+ */
+function drawSegmentedRoof(
+  ctx: CanvasRenderingContext2D,
+  polygon: Array<{ x: number; y: number }>,
+  confidence: number,
+  fontSize = 10,
+  minBannerY = 30
+) {
+  if (polygon.length < 3) return
+  ctx.save()
+  ctx.beginPath()
+  ctx.moveTo(polygon[0].x, polygon[0].y)
+  for (let i = 1; i < polygon.length; i++) {
+    ctx.lineTo(polygon[i].x, polygon[i].y)
+  }
+  ctx.closePath()
+  ctx.fillStyle = 'rgba(239, 68, 68, 0.22)'
+  ctx.fill()
+  ctx.lineJoin = 'round'
+  ctx.lineWidth = 2.6
+  ctx.strokeStyle = 'rgba(34, 211, 238, 0.90)'
+  ctx.stroke()
+  ctx.lineWidth = 1.5
+  ctx.strokeStyle = '#EF4444'
+  ctx.stroke()
+
+  let topPt = polygon[0]
+  for (const pt of polygon) {
+    if (pt.y < topPt.y || (pt.y === topPt.y && pt.x < topPt.x)) topPt = pt
+  }
+  const lbl = confidence.toFixed(2)
+  ctx.font = `bold ${fontSize}px Arial, sans-serif`
+  const pillW = Math.ceil(ctx.measureText(lbl).width) + 6
+  const pillH = fontSize + 4
+  const px = Math.max(2, topPt.x - Math.round(pillW / 2))
+  const py = Math.max(minBannerY + 2, topPt.y - pillH - 2)
+
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.78)'
+  ctx.fillRect(px, py, pillW, pillH)
+  ctx.fillStyle = '#FACC15'
+  ctx.textAlign = 'left'
+  ctx.fillText(lbl, px + 3, py + fontSize)
+  ctx.restore()
 }
 
 /**
@@ -617,15 +778,30 @@ async function extractBuildingCandidates(
       if (n4 >= 2) opened[idx] = 1
     }
   }
-  // 1-pass closing (dilate) merges two-slope large roofs split by ridge shadow
-  const cleanMask = new Uint8Array(opened)
+  // 2-pass morphological closing (dilate -> erode) merges two-slope roofs/galpões split by ridge shadows or vents
+  const dilated1 = new Uint8Array(opened)
   for (let y = 1; y < targetH - 1; y++) {
     const row = y * targetW
     for (let x = 1; x < targetW - 1; x++) {
       const idx = row + x
       if (opened[idx]) continue
-      const n4 = opened[idx - 1] + opened[idx + 1] + opened[idx - targetW] + opened[idx + targetW]
-      if (n4 >= 3) cleanMask[idx] = 1
+      if (
+        opened[idx - 1] || opened[idx + 1] || opened[idx - targetW] || opened[idx + targetW] ||
+        (opened[idx - targetW - 1] && opened[idx + targetW + 1]) ||
+        (opened[idx - targetW + 1] && opened[idx + targetW - 1])
+      ) {
+        dilated1[idx] = 1
+      }
+    }
+  }
+  const cleanMask = new Uint8Array(dilated1)
+  for (let y = 1; y < targetH - 1; y++) {
+    const row = y * targetW
+    for (let x = 1; x < targetW - 1; x++) {
+      const idx = row + x
+      if (!dilated1[idx]) continue
+      const n4 = dilated1[idx - 1] + dilated1[idx + 1] + dilated1[idx - targetW] + dilated1[idx + targetW]
+      if (n4 < 3 && !opened[idx]) cleanMask[idx] = 0
     }
   }
 
@@ -759,6 +935,7 @@ async function extractBuildingCandidates(
         ? 'branco'
         : 'cinza'
 
+    const polygon = extractComponentPolygon(xs, ys, minX, minY, maxX, maxY)
     candidates.push({
       cx: meanX / targetW,
       cy: meanY / targetH,
@@ -773,6 +950,7 @@ async function extractBuildingCandidates(
       roofType,
       confidence,
       polygonIndex: polyIdx,
+      polygon,
     })
   }
 
@@ -934,20 +1112,17 @@ export async function renderAnnotatedDetectionImage(
     ctx.restore()
   }
 
-  ctx.lineWidth = 1.6
-  ctx.font = 'bold 10px Arial, sans-serif'
-
   for (const b of buildings) {
-    ctx.strokeStyle = 'rgba(34, 211, 238, 0.85)'
-    ctx.strokeRect(b.x + 1, b.y + 1, Math.max(2, b.w - 2), Math.max(2, b.h - 2))
-    ctx.strokeStyle = '#EF4444'
-    ctx.strokeRect(b.x, b.y, b.w, b.h)
-
-    const label = b.confidence.toFixed(2)
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.68)'
-    ctx.fillRect(b.x, Math.max(30, b.y - 11), 24, 11)
-    ctx.fillStyle = '#FACC15'
-    ctx.fillText(label, b.x + 2, Math.max(39, b.y - 2))
+    const poly =
+      b.polygon && b.polygon.length >= 3
+        ? b.polygon
+        : [
+            { x: b.x, y: b.y },
+            { x: b.x + b.w, y: b.y },
+            { x: b.x + b.w, y: b.y + b.h },
+            { x: b.x, y: b.y + b.h },
+          ]
+    drawSegmentedRoof(ctx, poly, b.confidence, 10, 30)
   }
 
   ctx.fillStyle = 'rgba(0, 0, 0, 0.82)'
@@ -1125,7 +1300,20 @@ export function computeTemporalChanges(
  * Renders a zoomed-in, cropped historical image focused STRICTLY on one specific polygon (e.g., UGM 629),
  * showing ONLY that polygon's outline, its own detected buildings, and its own Total / +Novas / -Removidas banner.
  */
-export async function renderCroppedPolygonImage(
+export interface CroppedPolygonBundle {
+  annotatedDataUrl: string
+  cleanBgDataUrl: string
+  autoBoxes: Array<{
+    x: number
+    y: number
+    w: number
+    h: number
+    confidence: number
+    polygon: Array<{ x: number; y: number }>
+  }>
+}
+
+export async function renderCroppedPolygonBundle(
   dataUrl: string,
   yearLabel: string,
   polygon: DrawnPolygonRegion,
@@ -1133,7 +1321,7 @@ export async function renderCroppedPolygonImage(
   minConfidence: number,
   ugmLabel: string,
   delta?: { added: number; removed: number }
-): Promise<string> {
+): Promise<CroppedPolygonBundle> {
   const img = await loadImage(dataUrl)
   const fullW = img.naturalWidth || img.width || 960
   const fullH = img.naturalHeight || img.height || 600
@@ -1159,7 +1347,7 @@ export async function renderCroppedPolygonImage(
   outCanvas.width = outW
   outCanvas.height = outH
   const ctx = outCanvas.getContext('2d')
-  if (!ctx) return dataUrl
+  if (!ctx) return { annotatedDataUrl: dataUrl, cleanBgDataUrl: dataUrl, autoBoxes: [] }
 
   ctx.drawImage(img, cropX0, cropY0, cropW, cropH, 0, 0, outW, outH)
 
@@ -1183,24 +1371,34 @@ export async function renderCroppedPolygonImage(
     ctx.restore()
   }
 
-  // Draw ONLY buildings inside this polygon
-  ctx.lineWidth = 2
-  ctx.font = 'bold 12px Arial, sans-serif'
+  // Save clean cropped background BEFORE drawing segmented roofs (for erasable segments in ImageAnnotationEditor)
+  const cleanBgDataUrl = outCanvas.toDataURL('image/jpeg', 0.92)
+
+  // Map each detected building's segmented polygon to crop coordinates and draw ONLY the segment + confidence badge
+  const mappedBoxes: CroppedPolygonBundle['autoBoxes'] = []
   for (const b of buildingsInPoly) {
     const rx = mapX(b.x)
     const ry = mapY(b.y)
     const rw = Math.max(8, mapX(b.x + b.w) - rx)
     const rh = Math.max(8, mapY(b.y + b.h) - ry)
-    ctx.strokeStyle = 'rgba(34, 211, 238, 0.9)'
-    ctx.strokeRect(rx + 1, ry + 1, Math.max(4, rw - 2), Math.max(4, rh - 2))
-    ctx.strokeStyle = '#EF4444'
-    ctx.strokeRect(rx, ry, rw, rh)
-
-    const lbl = b.confidence.toFixed(2)
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.72)'
-    ctx.fillRect(rx, Math.max(34, ry - 14), 30, 14)
-    ctx.fillStyle = '#FACC15'
-    ctx.fillText(lbl, rx + 2, Math.max(45, ry - 3))
+    const mappedPoly =
+      b.polygon && b.polygon.length >= 3
+        ? b.polygon.map((pt) => ({ x: mapX(pt.x), y: mapY(pt.y) }))
+        : [
+            { x: rx, y: ry },
+            { x: rx + rw, y: ry },
+            { x: rx + rw, y: ry + rh },
+            { x: rx, y: ry + rh },
+          ]
+    drawSegmentedRoof(ctx, mappedPoly, b.confidence, 12, 34)
+    mappedBoxes.push({
+      x: rx,
+      y: ry,
+      w: rw,
+      h: rh,
+      confidence: b.confidence,
+      polygon: mappedPoly,
+    })
   }
 
   // Top banner dedicated to this specific UGM
@@ -1222,7 +1420,32 @@ export async function renderCroppedPolygonImage(
     ctx.fillText(`Detectadas: ${buildingsInPoly.length}`, outW - 12, 22)
   }
 
-  return outCanvas.toDataURL('image/jpeg', 0.91)
+  return {
+    annotatedDataUrl: outCanvas.toDataURL('image/jpeg', 0.91),
+    cleanBgDataUrl,
+    autoBoxes: mappedBoxes,
+  }
+}
+
+export async function renderCroppedPolygonImage(
+  dataUrl: string,
+  yearLabel: string,
+  polygon: DrawnPolygonRegion,
+  buildingsInPoly: DetectedBuilding[],
+  minConfidence: number,
+  ugmLabel: string,
+  delta?: { added: number; removed: number }
+): Promise<string> {
+  const bundle = await renderCroppedPolygonBundle(
+    dataUrl,
+    yearLabel,
+    polygon,
+    buildingsInPoly,
+    minConfidence,
+    ugmLabel,
+    delta
+  )
+  return bundle.annotatedDataUrl
 }
 
 
