@@ -58,6 +58,17 @@ export interface OccupancyRow {
   total: number
 }
 
+export interface ManualAnnotationShape {
+  id: string
+  tool: 'point' | 'line' | 'rect' | 'circle' | 'polygon' | 'freehand' | 'text'
+  color: string
+  lineWidth: number
+  points: Array<{ x: number; y: number }>
+  category: string
+  countsAsBuilding: boolean
+  labelText?: string
+}
+
 export interface HistoricalImage {
   year: string
   dataUrl: string
@@ -65,6 +76,9 @@ export interface HistoricalImage {
   detectedCount?: number
   cleanBgDataUrl?: string
   autoBoxes?: Array<{ x: number; y: number; w: number; h: number; confidence: number; polygon?: Array<{ x: number; y: number }> }>
+  manualShapes?: ManualAnnotationShape[]
+  deletedShapeIds?: string[]
+  footerNote?: string
   label: string
 }
 
