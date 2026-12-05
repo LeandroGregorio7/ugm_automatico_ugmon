@@ -400,7 +400,7 @@ export async function showQueueOnArcGISView(
 function resolveLegendFromRenderer(
   layer: FeatureLayer,
   attrs: Record<string, unknown>
-): { legendColor: string; legendOutlineColor: string; legendLabel: string } {
+): { legendColor: string; legendOutlineColor: string; legendLabel: string; legendItems: Array<{ color: string; outlineColor: string; label: string; isMatched?: boolean }> } {
   const renderer = layer.renderer as unknown as Record<string, any> | null | undefined
 
   const colorObjToCss = (c: any): { css: string; alpha: number } => {
@@ -463,15 +463,17 @@ function resolveLegendFromRenderer(
   }
 
   if (!renderer) {
-    return { legendColor: '#0079C1', legendOutlineColor: '#0F3D5E', legendLabel: layer.title || '' }
+    return { legendColor: '#0079C1', legendOutlineColor: '#0F3D5E', legendLabel: layer.title || '', legendItems: [{ color: '#0079C1', outlineColor: '#0F3D5E', label: layer.title || '', isMatched: true }] }
   }
 
   if (renderer.type === 'simple' && renderer.symbol) {
     const { fill, outline } = extractSymbolColors(renderer.symbol)
+    const lbl = renderer.label || layer.title || ''
     return {
       legendColor: fill,
       legendOutlineColor: outline,
-      legendLabel: renderer.label || layer.title || '',
+      legendLabel: lbl,
+      legendItems: [{ color: fill, outlineColor: outline, label: lbl, isMatched: true }],
     }
   }
 
@@ -482,20 +484,31 @@ function resolveLegendFromRenderer(
     const match = renderer.uniqueValueInfos.find(
       (info: any) => String(info.value ?? '').trim().toLowerCase() === normVal
     )
+    const allItems = renderer.uniqueValueInfos.slice(0, 8).map((info: any) => {
+      const c = extractSymbolColors(info.symbol)
+      const isHit = String(info.value ?? '').trim().toLowerCase() === normVal
+      return { color: c.fill, outlineColor: c.outline, label: info.label || String(info.value || ''), isMatched: isHit }
+    })
     if (match) {
       const { fill, outline } = extractSymbolColors(match.symbol)
+      const lbl = match.label || String(match.value || layer.title || '')
+      const matchedItem = { color: fill, outlineColor: outline, label: lbl, isMatched: true }
+      const others = allItems.filter((it: any) => !it.isMatched).slice(0, 5)
       return {
         legendColor: fill,
         legendOutlineColor: outline,
-        legendLabel: match.label || String(match.value || layer.title || ''),
+        legendLabel: lbl,
+        legendItems: [matchedItem, ...others],
       }
     }
     if (renderer.defaultSymbol) {
       const { fill, outline } = extractSymbolColors(renderer.defaultSymbol)
+      const lbl = renderer.defaultLabel || layer.title || ''
       return {
         legendColor: fill,
         legendOutlineColor: outline,
-        legendLabel: renderer.defaultLabel || layer.title || '',
+        legendLabel: lbl,
+        legendItems: [{ color: fill, outlineColor: outline, label: lbl, isMatched: true }, ...allItems.slice(0, 5)],
       }
     }
   }
@@ -508,10 +521,12 @@ function resolveLegendFromRenderer(
     )
     if (match) {
       const { fill, outline } = extractSymbolColors(match.symbol)
+      const lbl = match.label || layer.title || ''
       return {
         legendColor: fill,
         legendOutlineColor: outline,
-        legendLabel: match.label || layer.title || '',
+        legendLabel: lbl,
+        legendItems: [{ color: fill, outlineColor: outline, label: lbl, isMatched: true }],
       }
     }
   }
@@ -547,23 +562,43 @@ function summarizeAttributes(
       !skip.some((s) => s.length > 3 && k.toLowerCase().includes(s))
   )
 
-  const bestValues = preferred
-    .map((p) => entries.find(([k]) => k.toLowerCase() === p || k.toLowerCase().includes(p)))
-    .filter((x): x is [string, unknown] => Boolean(x))
-    .slice(0, 2)
-    .map(([, v]) => String(v).trim())
+  const isJudicialLayer =
+    layerTitle.toLowerCase().includes('judicial') || layerTitle.toLowerCase().includes('judiciais')
 
-  const uniqueBest = Array.from(new Set(bestValues))
-  const label =
-    uniqueBest.length > 0
-      ? uniqueBest.join(' — ')
-      : legendLabel && legendLabel !== layerTitle
-      ? legendLabel
-      : entries[0]?.[1]
-      ? String(entries[0][1]).trim()
-      : ''
+  let finding = ''
+  if (isJudicialLayer) {
+    const cnjEntry = entries.find(([k]) => {
+      const kl = k.toLowerCase()
+      return kl.includes('processo_pje') || kl.includes('cnj') || kl === 'nr_processo' || kl === 'processo'
+    })
+    const seiEntry = entries.find(([k]) => k.toLowerCase().includes('sei'))
+    const parts: string[] = []
+    if (cnjEntry) parts.push(`Processo CNJ/PJe: ${String(cnjEntry[1]).trim()}`)
+    if (seiEntry) parts.push(`SEI: ${String(seiEntry[1]).trim()}`)
+    if (parts.length === 0) {
+      const fallback = entries.find(([, v]) => !['urbano', 'rural'].includes(String(v).trim().toLowerCase()))
+      if (fallback) parts.push(String(fallback[1]).trim())
+    }
+    finding = parts.length > 0 ? `Incide em ${layerTitle} — ${parts.join(' | ')}` : `Incide em ${layerTitle}`
+  } else {
+    const bestValues = preferred
+      .map((p) => entries.find(([k]) => k.toLowerCase() === p || k.toLowerCase().includes(p)))
+      .filter((x): x is [string, unknown] => Boolean(x))
+      .slice(0, 2)
+      .map(([, v]) => String(v).trim())
 
-  const finding = label ? `Incide em ${layerTitle}: ${label}` : `Incide em ${layerTitle}`
+    const uniqueBest = Array.from(new Set(bestValues))
+    const label =
+      uniqueBest.length > 0
+        ? uniqueBest.join(' — ')
+        : legendLabel && legendLabel !== layerTitle
+        ? legendLabel
+        : entries[0]?.[1]
+        ? String(entries[0][1]).trim()
+        : ''
+
+    finding = label ? `Incide em ${layerTitle}: ${label}` : `Incide em ${layerTitle}`
+  }
   const cleanAttributes = entries.slice(0, 8).map(([key, v]) => ({ key, value: String(v).trim() }))
   const detail = cleanAttributes.map((a) => `${a.key}: ${a.value}`).join(' | ')
   return { finding, detail, cleanAttributes }
@@ -593,7 +628,8 @@ export async function runSpatialInterference(
         const res = await item.layer.queryFeatures(query)
         if (res.features.length > 0) {
           const firstAttrs = (res.features[0].attributes || {}) as Record<string, unknown>
-          const { legendColor, legendOutlineColor, legendLabel } = resolveLegendFromRenderer(item.layer, firstAttrs)
+          const { legendColor, legendOutlineColor, legendLabel, legendItems } = resolveLegendFromRenderer(item.layer, firstAttrs)
+          const isJudicial = item.title.toLowerCase().includes('judicial') || item.title.toLowerCase().includes('judiciais')
           const { finding, detail, cleanAttributes } = summarizeAttributes(
             firstAttrs,
             item.title,
@@ -610,6 +646,8 @@ export async function runSpatialInterference(
             legendColor,
             legendOutlineColor,
             legendLabel,
+            legendItems,
+            isJudicial,
             featureCount: res.features.length,
             source: `Monitora-DF / ${item.groupTitle}`,
             selected: !item.title.toLowerCase().includes('regiões administrativas') && !item.title.toLowerCase().includes('regioes administrativas'),
@@ -699,13 +737,7 @@ async function compositeLegendCard(
       }
       ctx.drawImage(img, 0, 0)
 
-      const attrs = inf.attributes && inf.attributes.length > 0 ? inf.attributes.slice(0, 7) : []
-      const cardW = Math.min(460, Math.round(img.width * 0.43))
-      const keyColW = 138
-      const valColX = keyColW + 14
-      const valMaxW = cardW - valColX - 12
-
-      const wrapText = (text: string, maxW: number): string[] => {
+      const wrapText = (text: string, maxW: number, maxLines = 4): string[] => {
         const words = String(text || '').split(/\s+/)
         const lines: string[] = []
         let line = ''
@@ -719,78 +751,146 @@ async function compositeLegendCard(
           }
         }
         if (line) lines.push(line)
-        return lines.length > 0 ? lines.slice(0, 4) : ['—']
+        return lines.length > 0 ? lines.slice(0, maxLines) : ['—']
       }
 
-      ctx.font = '11px Arial, sans-serif'
-      const preparedRows = attrs.map((attr) => {
-        const cleanKey = attr.key.length > 20 ? attr.key.slice(0, 19) + '…' : attr.key
-        const valLines = wrapText(attr.value, valMaxW)
-        return { key: cleanKey, valLines }
-      })
+      const drawSwatch = (sx: number, sy: number, fillCss: string, outlineCss: string) => {
+        if (fillCss && fillCss !== 'transparent') {
+          ctx.fillStyle = fillCss
+          ctx.fillRect(sx, sy, 22, 14)
+        } else {
+          ctx.fillStyle = '#FFFFFF'
+          ctx.fillRect(sx, sy, 22, 14)
+        }
+        ctx.strokeStyle = outlineCss || '#0F3D5E'
+        ctx.lineWidth = !fillCss || fillCss === 'transparent' ? 2.6 : 1.4
+        ctx.strokeRect(sx, sy, 22, 14)
+      }
 
-      const totalValLines = preparedRows.reduce((acc, r) => acc + r.valLines.length, 0)
-      const cardH = Math.min(img.height - 32, 74 + totalValLines * 15 + preparedRows.length * 6 + 10)
+      // MODE A: AÇÕES JUDICIAIS -> Full legible attribute popup (CNJ/PJe, SEI, Objeto, Responsável, Escritório)
+      if (inf.isJudicial) {
+        const attrs = (inf.attributes || [])
+          .filter((at) => !['urbano', 'rural'].includes(at.value.trim().toLowerCase()))
+          .slice(0, 7)
+        const cardW = Math.min(470, Math.round(img.width * 0.44))
+        const keyColW = 136
+        const valColX = keyColW + 14
+        const valMaxW = cardW - valColX - 12
+
+        ctx.font = '11px Arial, sans-serif'
+        const preparedRows = attrs.map((attr) => ({
+          key: attr.key.length > 19 ? attr.key.slice(0, 18) + '…' : attr.key,
+          valLines: wrapText(attr.value, valMaxW, 4),
+        }))
+
+        const totalLines = preparedRows.reduce((acc, r) => acc + r.valLines.length, 0)
+        const cardH = Math.min(img.height - 28, 72 + totalLines * 15 + preparedRows.length * 6 + 10)
+        const x = img.width - cardW - 14
+        const y = 14
+
+        ctx.save()
+        ctx.shadowColor = 'rgba(15, 23, 42, 0.38)'
+        ctx.shadowBlur = 12
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.96)'
+        ctx.fillRect(x, y, cardW, cardH)
+        ctx.restore()
+        ctx.strokeStyle = '#CBD5E1'
+        ctx.lineWidth = 1
+        ctx.strokeRect(x, y, cardW, cardH)
+
+        ctx.fillStyle = '#0F3D5E'
+        ctx.fillRect(x, y, cardW, 30)
+        ctx.fillStyle = '#FFFFFF'
+        ctx.font = 'bold 13px Arial, sans-serif'
+        ctx.fillText(`POPUP — ${inf.layerName}`.slice(0, 52), x + 10, y + 20)
+
+        drawSwatch(x + 10, y + 39, inf.legendColor || 'transparent', inf.legendOutlineColor || '#1D4ED8')
+        ctx.fillStyle = '#0F172A'
+        ctx.font = 'bold 12px Arial, sans-serif'
+        ctx.fillText((inf.legendLabel || inf.layerName).slice(0, 48), x + 40, y + 50)
+
+        ctx.strokeStyle = '#E2E8F0'
+        ctx.beginPath()
+        ctx.moveTo(x + 10, y + 61)
+        ctx.lineTo(x + cardW - 10, y + 61)
+        ctx.stroke()
+
+        let ry = y + 77
+        for (const row of preparedRows) {
+          if (ry > y + cardH - 10) break
+          ctx.fillStyle = '#475569'
+          ctx.font = 'bold 11px Arial, sans-serif'
+          ctx.fillText(`${row.key}:`, x + 10, ry)
+          ctx.fillStyle = '#0F172A'
+          ctx.font = '11px Arial, sans-serif'
+          for (const vLine of row.valLines) {
+            if (ry > y + cardH - 8) break
+            ctx.fillText(vLine, x + valColX, ry)
+            ry += 15
+          }
+          ry += 6
+        }
+
+        resolve(canvas.toDataURL('image/jpeg', 0.92))
+        return
+      }
+
+      // MODE B: ALL OTHER LAYERS -> Clean COLOR LEGEND ONLY (Color Swatch + Class Name, no attribute popup!)
+      const items =
+        inf.legendItems && inf.legendItems.length > 0
+          ? inf.legendItems.slice(0, 6)
+          : [
+              {
+                color: inf.legendColor || '#0079C1',
+                outlineColor: inf.legendOutlineColor || '#0F3D5E',
+                label: inf.legendLabel || inf.layerName,
+                isMatched: true,
+              },
+            ]
+
+      const cardW = Math.min(340, Math.round(img.width * 0.32))
+      ctx.font = '12px Arial, sans-serif'
+      const wrappedItems = items.map((it) => ({
+        ...it,
+        lines: wrapText(it.label || inf.layerName, cardW - 52, 2),
+      }))
+      const totalLabelLines = wrappedItems.reduce((acc, it) => acc + it.lines.length, 0)
+      const cardH = Math.min(img.height - 28, 42 + totalLabelLines * 16 + wrappedItems.length * 8 + 8)
       const x = img.width - cardW - 14
       const y = 14
 
       ctx.save()
-      ctx.shadowColor = 'rgba(15, 23, 42, 0.38)'
-      ctx.shadowBlur = 12
+      ctx.shadowColor = 'rgba(15, 23, 42, 0.35)'
+      ctx.shadowBlur = 10
       ctx.fillStyle = 'rgba(255, 255, 255, 0.96)'
       ctx.fillRect(x, y, cardW, cardH)
       ctx.restore()
-      ctx.strokeStyle = '#CBD5E1'
-      ctx.lineWidth = 1
+      ctx.strokeStyle = '#94A3B8'
+      ctx.lineWidth = 1.2
       ctx.strokeRect(x, y, cardW, cardH)
 
-      // Header bar
+      // Legend header
       ctx.fillStyle = '#0F3D5E'
-      ctx.fillRect(x, y, cardW, 30)
+      ctx.fillRect(x, y, cardW, 28)
       ctx.fillStyle = '#FFFFFF'
-      ctx.font = 'bold 13px Arial, sans-serif'
-      ctx.fillText(inf.layerName.slice(0, 52), x + 10, y + 20)
-
-      // Real Renderer Color Swatch (supports both solid fill and hollow colored outline!)
-      const fillCss = inf.legendColor || 'transparent'
-      const outlineCss = inf.legendOutlineColor || '#0F3D5E'
-      if (fillCss !== 'transparent') {
-        ctx.fillStyle = fillCss
-        ctx.fillRect(x + 10, y + 39, 22, 15)
-      } else {
-        ctx.fillStyle = '#FFFFFF'
-        ctx.fillRect(x + 10, y + 39, 22, 15)
-      }
-      ctx.strokeStyle = outlineCss
-      ctx.lineWidth = fillCss === 'transparent' ? 2.8 : 1.5
-      ctx.strokeRect(x + 10, y + 39, 22, 15)
-
-      ctx.fillStyle = '#0F172A'
       ctx.font = 'bold 12px Arial, sans-serif'
-      ctx.fillText((inf.legendLabel || inf.layerName).slice(0, 48), x + 40, y + 51)
+      ctx.fillText(`LEGENDA — ${inf.layerName}`.slice(0, 42), x + 10, y + 18)
 
-      ctx.strokeStyle = '#E2E8F0'
-      ctx.lineWidth = 1
-      ctx.beginPath()
-      ctx.moveTo(x + 10, y + 63)
-      ctx.lineTo(x + cardW - 10, y + 63)
-      ctx.stroke()
-
-      // Clean 2-column wrapped attributes
-      let ry = y + 79
-      for (const row of preparedRows) {
-        if (ry > y + cardH - 10) break
-        ctx.fillStyle = '#475569'
-        ctx.font = 'bold 11px Arial, sans-serif'
-        ctx.fillText(`${row.key}:`, x + 10, ry)
-        ctx.fillStyle = '#0F172A'
-        ctx.font = '11px Arial, sans-serif'
-        for (const vLine of row.valLines) {
-          if (ry > y + cardH - 8) break
-          ctx.fillText(vLine, x + valColX, ry)
-          ry += 15
+      let ly = y + 40
+      for (const it of wrappedItems) {
+        if (ly > y + cardH - 12) break
+        if (it.isMatched) {
+          ctx.fillStyle = 'rgba(0, 121, 193, 0.09)'
+          ctx.fillRect(x + 5, ly - 4, cardW - 10, it.lines.length * 16 + 6)
         }
-        ry += 6
+        drawSwatch(x + 10, ly, it.color, it.outlineColor)
+        ctx.fillStyle = '#0F172A'
+        ctx.font = it.isMatched ? 'bold 11.5px Arial, sans-serif' : '11px Arial, sans-serif'
+        for (const l of it.lines) {
+          ctx.fillText(l, x + 40, ly + 11)
+          ly += 16
+        }
+        ly += 8
       }
 
       resolve(canvas.toDataURL('image/jpeg', 0.92))

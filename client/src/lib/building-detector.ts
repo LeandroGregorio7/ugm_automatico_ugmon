@@ -25,12 +25,21 @@ export interface DrawnPolygonRegion {
   areaPx: number
 }
 
+export interface EnabledRoofColors {
+  branco: boolean
+  cinza: boolean
+  laranja: boolean
+}
+
 export interface DetectionOptions {
   minConfidence: number // 0.45 .. 0.85 (default 0.56)
-  minAreaPx: number     // default 16 (supports small roofs in multi-polygon wide prints)
-  maxAreaPx: number     // default 5500
+  minAreaPx: number     // default 16
+  maxAreaPx: number     // default 28000
+  minRectangularity?: number // 0.35 .. 0.75 (default 0.52)
+  minEdgeContrast?: number   // 0.08 .. 0.35 (default 0.16)
+  enabledColors?: EnabledRoofColors
   borderColor?: BorderMaskColor
-  referencePolygons?: DrawnPolygonRegion[] // anchors polygon IDs across years
+  referencePolygons?: DrawnPolygonRegion[]
 }
 
 export interface ImageDetectionResult {
@@ -73,6 +82,9 @@ export const DEFAULT_DETECTION_OPTIONS: DetectionOptions = {
   minConfidence: 0.56,
   minAreaPx: 16,
   maxAreaPx: 28000,
+  minRectangularity: 0.52,
+  minEdgeContrast: 0.16,
+  enabledColors: { branco: true, cinza: true, laranja: true },
   borderColor: 'none',
 }
 
@@ -490,7 +502,10 @@ async function extractBuildingCandidates(
   minAreaPx: number,
   maxAreaPx: number,
   borderColor: BorderMaskColor = 'none',
-  referencePolygons?: DrawnPolygonRegion[]
+  referencePolygons?: DrawnPolygonRegion[],
+  minRectangularity = 0.52,
+  minEdgeContrast = 0.16,
+  enabledColors: EnabledRoofColors = { branco: true, cinza: true, laranja: true }
 ): Promise<{
   img: HTMLImageElement
   targetW: number
@@ -563,7 +578,7 @@ async function extractBuildingCandidates(
     gray[i] = 0.299 * r + 0.587 * g + 0.114 * b
 
     const scored = scoreRoofPixel(r, g, b)
-    if (scored.score > 0 && scored.roofType) {
+    if (scored.score > 0 && scored.roofType && enabledColors[scored.roofType]) {
       roofScore[i] = scored.score
       roofKind[i] = scored.roofType === 'branco' ? 1 : scored.roofType === 'cinza' ? 2 : 3
     }
@@ -687,13 +702,27 @@ async function extractBuildingCandidates(
     const meanX = xs.reduce((a, b) => a + b, 0) / area
     const meanY = ys.reduce((a, b) => a + b, 0) / area
 
-    // Strict Oriented Square/Rectangle Shape Filter (rejects amorphous clearings, dirt patches & trash!)
+    // User-controlled Oriented Square/Rectangle Shape Filter
     const { rectangularity, aspect } = computeOrientedRectangleMetrics(xs, ys, meanX, meanY)
-    if (rectangularity < 0.42 || aspect > 3.6) continue
+    if (rectangularity < minRectangularity || aspect > 3.4) continue
 
-    // Check perimeter edge sharpness vs interior uniformity (rejects noisy trash piles & soft soil!)
+    // User-controlled Perimeter Edge Contrast (Sobel) + Exterior-Ring Luminance Step (rejects flat dirt clearings!)
     const avgBoundaryEdge = boundaryEdgeSum / Math.max(1, boundaryCount)
-    if (avgBoundaryEdge < 0.10) continue
+    if (avgBoundaryEdge < minEdgeContrast) continue
+
+    // Reject sparse grass clearings (high greenish pixel ratio inside bounding box)
+    let greenInside = 0
+    let boxPx = 0
+    for (let by = minY; by <= maxY; by += 2) {
+      const brow = by * targetW
+      for (let bx = minX; bx <= maxX; bx += 2) {
+        const bp = (brow + bx) * 4
+        const exgBox = (2 * data[bp + 1] - data[bp] - data[bp + 2]) / 255
+        if (exgBox > 0.04) greenInside++
+        boxPx++
+      }
+    }
+    if (boxPx > 0 && greenInside / boxPx > 0.24) continue
 
     const grayMean = graySum / area
     const grayStd = Math.sqrt(Math.max(0, graySqSum / area - grayMean * grayMean))
@@ -954,7 +983,10 @@ export async function detectBuildingsInImage(
     options.minAreaPx,
     options.maxAreaPx,
     options.borderColor || 'none',
-    options.referencePolygons
+    options.referencePolygons,
+    options.minRectangularity ?? DEFAULT_DETECTION_OPTIONS.minRectangularity,
+    options.minEdgeContrast ?? DEFAULT_DETECTION_OPTIONS.minEdgeContrast,
+    options.enabledColors ?? DEFAULT_DETECTION_OPTIONS.enabledColors
   )
   const filtered = candidates.filter((b) => b.confidence >= options.minConfidence)
   const perPolygonCounts = polygons.map((poly) => ({
@@ -1191,4 +1223,42 @@ export async function renderCroppedPolygonImage(
   }
 
   return outCanvas.toDataURL('image/jpeg', 0.91)
+}
+
+
+/**
+ * Renders the clean background image (with optional cyan polygon outlines, WITHOUT baked red auto-boxes)
+ * so ImageAnnotationEditor can display automatic boxes as interactive, erasable vector objects!
+ */
+export async function renderCleanBackgroundImage(
+  dataUrl: string,
+  polygons: DrawnPolygonRegion[] = []
+): Promise<string> {
+  const img = await loadImage(dataUrl)
+  const targetW = Math.min(960, img.naturalWidth || img.width || 960)
+  const scale = targetW / (img.naturalWidth || img.width || targetW)
+  const targetH = Math.max(100, Math.round((img.naturalHeight || img.height || 600) * scale))
+
+  const outCanvas = document.createElement('canvas')
+  outCanvas.width = targetW
+  outCanvas.height = targetH
+  const ctx = outCanvas.getContext('2d')
+  if (!ctx) return dataUrl
+
+  ctx.drawImage(img, 0, 0, targetW, targetH)
+  for (const poly of polygons) {
+    if (poly.hull.length < 3) continue
+    ctx.save()
+    ctx.beginPath()
+    ctx.moveTo(poly.hull[0][0], poly.hull[0][1])
+    for (let i = 1; i < poly.hull.length; i++) ctx.lineTo(poly.hull[i][0], poly.hull[i][1])
+    ctx.closePath()
+    ctx.fillStyle = 'rgba(34, 211, 238, 0.08)'
+    ctx.fill()
+    ctx.lineWidth = 2.4
+    ctx.strokeStyle = '#22D3EE'
+    ctx.stroke()
+    ctx.restore()
+  }
+  return outCanvas.toDataURL('image/jpeg', 0.92)
 }
