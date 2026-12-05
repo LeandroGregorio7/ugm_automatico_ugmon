@@ -49,8 +49,10 @@ import {
   computeTemporalChanges,
   detectBuildingsInImage,
   renderAnnotatedDetectionImage,
+  renderCleanBackgroundImage,
   renderCroppedPolygonImage,
   type BorderMaskColor,
+  type EnabledRoofColors,
   type ConfidenceProfileAnalysis,
   type TemporalCountRow,
 } from '@/lib/building-detector'
@@ -132,6 +134,9 @@ export default function App() {
   const [uploadHistYear, setUploadHistYear] = useState('auto')
   const [detectMinConf, setDetectMinConf] = useState(DEFAULT_DETECTION_OPTIONS.minConfidence)
   const [detectMinArea, setDetectMinArea] = useState(DEFAULT_DETECTION_OPTIONS.minAreaPx)
+  const [detectMinRect, setDetectMinRect] = useState(DEFAULT_DETECTION_OPTIONS.minRectangularity ?? 0.52)
+  const [detectMinEdge, setDetectMinEdge] = useState(DEFAULT_DETECTION_OPTIONS.minEdgeContrast ?? 0.16)
+  const [detectColors, setDetectColors] = useState<EnabledRoofColors>({ branco: true, cinza: true, laranja: true })
   const [confProfile, setConfProfile] = useState<ConfidenceProfileAnalysis | null>(null)
   const [borderMaskColor, setBorderMaskColor] = useState<BorderMaskColor>('none')
   const [multiPolySummary, setMultiPolySummary] = useState<
@@ -548,6 +553,9 @@ export default function App() {
           minConfidence: confToUse,
           minAreaPx: areaToUse,
           maxAreaPx: DEFAULT_DETECTION_OPTIONS.maxAreaPx,
+          minRectangularity: detectMinRect,
+          minEdgeContrast: detectMinEdge,
+          enabledColors: detectColors,
           borderColor: borderMaskColor,
           referencePolygons: refPolygons,
         })
@@ -573,9 +581,18 @@ export default function App() {
           row ? { added: row.added, removed: row.removed } : undefined,
           entry.polygons
         )
+        const cleanBgDataUrl = await renderCleanBackgroundImage(entry.img.dataUrl, entry.polygons)
         updatedImages.push({
           ...entry.img,
           annotatedDataUrl,
+          cleanBgDataUrl,
+          autoBoxes: entry.buildings.map((b) => ({
+            x: b.x,
+            y: b.y,
+            w: b.w,
+            h: b.h,
+            confidence: b.confidence,
+          })),
           detectedCount: entry.buildings.length,
         })
       }
@@ -1724,6 +1741,53 @@ export default function App() {
                                 className="accent-[#0079C1]"
                               />
                             </label>
+                            <label className="flex flex-col gap-0.5">
+                              <span>Forma (Retangularidade): <strong>{detectMinRect.toFixed(2)}</strong></span>
+                              <input
+                                type="range"
+                                min="0.35"
+                                max="0.75"
+                                step="0.02"
+                                value={detectMinRect}
+                                onChange={(e) => setDetectMinRect(parseFloat(e.target.value))}
+                                className="accent-[#0079C1]"
+                              />
+                            </label>
+                            <label className="flex flex-col gap-0.5">
+                              <span>Borda / Contraste: <strong>{detectMinEdge.toFixed(2)}</strong></span>
+                              <input
+                                type="range"
+                                min="0.08"
+                                max="0.35"
+                                step="0.01"
+                                value={detectMinEdge}
+                                onChange={(e) => setDetectMinEdge(parseFloat(e.target.value))}
+                                className="accent-[#0079C1]"
+                              />
+                            </label>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-700 pt-0.5">
+                            <span className="font-semibold text-[#0F3D5E]">Cores de Telhado:</span>
+                            {(
+                              [
+                                ['branco', 'Branco / Metálico'],
+                                ['cinza', 'Cinza / Laje'],
+                                ['laranja', 'Laranja / Cerâmica'],
+                              ] as Array<[keyof EnabledRoofColors, string]>
+                            ).map(([k, lbl]) => (
+                              <label key={k} className="inline-flex items-center gap-1 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={detectColors[k]}
+                                  onChange={(e) =>
+                                    setDetectColors((prev) => ({ ...prev, [k]: e.target.checked }))
+                                  }
+                                  className="rounded text-[#0079C1]"
+                                />
+                                <span>{lbl}</span>
+                              </label>
+                            ))}
                           </div>
                         </div>
                       </>
@@ -2692,7 +2756,10 @@ export default function App() {
         return (
           <ImageAnnotationEditor
             imageUrl={curImg.annotatedDataUrl || curImg.dataUrl}
-            title={`Inspeção e Desenho Manual — Ano ${curImg.year}`}
+            cleanBgUrl={curImg.cleanBgDataUrl}
+            initialAutoBoxes={curImg.autoBoxes}
+            yearLabel={curImg.year}
+            title={`Inspeção, Borracha de BBox e Desenho — Ano ${curImg.year}`}
             statsBadge={
               curRow
                 ? `Total: ${curRow.total} | +${curRow.added} Novas | -${curRow.removed} Removidas`
@@ -2706,8 +2773,9 @@ export default function App() {
                 i !== null && i < activeItem.histImages.length - 1 ? i + 1 : i
               )
             }
-            onApply={(mergedUrl, addedCount) => {
+            onApply={(mergedUrl, finalTotalCount, remainingAutoBoxes) => {
               const targetIdx = inspectorIdx
+              const targetYear = curImg.year
               updateActiveItem((it) => ({
                 ...it,
                 histImages: it.histImages.map((h, i) =>
@@ -2715,16 +2783,18 @@ export default function App() {
                     ? {
                         ...h,
                         annotatedDataUrl: mergedUrl,
-                        detectedCount: (h.detectedCount ?? 0) + addedCount,
+                        autoBoxes: remainingAutoBoxes,
+                        detectedCount: finalTotalCount,
                       }
                     : h
                 ),
+                occupancy: it.occupancy.map((row) =>
+                  String(row.year) === String(targetYear)
+                    ? { ...row, total: finalTotalCount }
+                    : row
+                ),
               }))
-              notify(
-                addedCount > 0
-                  ? `Anotações manuais (+${addedCount}) aplicadas à imagem de ${curImg.year} no relatório!`
-                  : `Imagem de ${curImg.year} atualizada no relatório!`
-              )
+              notify(`Imagem e contagem de ${targetYear} (Total: ${finalTotalCount}) atualizadas no relatório!`)
               setInspectorIdx(null)
             }}
             onClose={() => setInspectorIdx(null)}
