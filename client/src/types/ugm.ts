@@ -64,7 +64,7 @@ export interface HistoricalImage {
   annotatedDataUrl?: string
   detectedCount?: number
   cleanBgDataUrl?: string
-  autoBoxes?: Array<{ x: number; y: number; w: number; h: number; confidence: number }>
+  autoBoxes?: Array<{ x: number; y: number; w: number; h: number; confidence: number; polygon?: Array<{ x: number; y: number }> }>
   label: string
 }
 
