@@ -25,7 +25,7 @@ import {
   UploadCloud,
   X,
 } from 'lucide-react'
-import ImageAnnotationEditor from '@/components/ImageAnnotationEditor'
+import ImageAnnotationEditor, { renderCompositeAnnotatedImage } from '@/components/ImageAnnotationEditor'
 import {
   DEFAULT_PORTAL_SETTINGS,
   captureNativeLayerMaps,
@@ -2761,6 +2761,8 @@ export default function App() {
             imageUrl={curImg.annotatedDataUrl || curImg.dataUrl}
             cleanBgUrl={curImg.cleanBgDataUrl}
             initialAutoBoxes={curImg.autoBoxes}
+            initialShapes={curImg.manualShapes}
+            initialFooterNote={curImg.footerNote}
             yearLabel={curImg.year}
             title={`Inspeção, Borracha de Segmentos e Desenho — Ano ${curImg.year}`}
             statsBadge={
@@ -2776,28 +2778,95 @@ export default function App() {
                 i !== null && i < activeItem.histImages.length - 1 ? i + 1 : i
               )
             }
-            onApply={(mergedUrl, finalTotalCount, remainingAutoBoxes) => {
+            onApply={async (
+              mergedUrl,
+              finalTotalCount,
+              remainingAutoBoxes,
+              savedShapes,
+              savedFooterNote,
+              deletedShapeIds
+            ) => {
               const targetIdx = inspectorIdx
               const targetYear = curImg.year
+              const targetYearNum = parseInt(targetYear, 10)
+              const snapshotHist = activeItem.histImages
+
+              // Build updated histImages: save current year + propagate manual shapes to subsequent years!
+              const nextHist = await Promise.all(
+                snapshotHist.map(async (h, i) => {
+                  if (i === targetIdx) {
+                    const prevDeleted = h.deletedShapeIds || []
+                    const mergedDeleted = Array.from(new Set([...prevDeleted, ...deletedShapeIds]))
+                    return {
+                      ...h,
+                      annotatedDataUrl: mergedUrl,
+                      autoBoxes: remainingAutoBoxes,
+                      manualShapes: savedShapes,
+                      deletedShapeIds: mergedDeleted,
+                      footerNote: savedFooterNote,
+                      detectedCount: finalTotalCount,
+                    }
+                  }
+
+                  const hYearNum = parseInt(h.year, 10)
+                  const isSubsequent =
+                    !Number.isNaN(targetYearNum) && !Number.isNaN(hYearNum)
+                      ? hYearNum > targetYearNum
+                      : i > targetIdx
+
+                  if (!isSubsequent) return h
+
+                  const existingDeleted = new Set([...(h.deletedShapeIds || []), ...deletedShapeIds])
+                  const existingShapes = (h.manualShapes || []).filter((s) => !existingDeleted.has(s.id))
+                  const existingMap = new Map(existingShapes.map((s) => [s.id, s]))
+
+                  for (const s of savedShapes) {
+                    if (!existingDeleted.has(s.id)) {
+                      existingMap.set(s.id, s)
+                    }
+                  }
+
+                  const mergedShapes = Array.from(existingMap.values())
+                  const nextAuto = h.autoBoxes || []
+                  const nextManualBuildings = mergedShapes.filter((s) => s.countsAsBuilding).length
+                  const nextTotal = nextAuto.length + nextManualBuildings
+
+                  const bgForRender = h.cleanBgDataUrl || h.dataUrl
+                  const nextAnnotatedUrl = await renderCompositeAnnotatedImage(
+                    bgForRender,
+                    h.year,
+                    nextAuto,
+                    mergedShapes,
+                    h.footerNote || '',
+                    Boolean(h.cleanBgDataUrl)
+                  )
+
+                  return {
+                    ...h,
+                    annotatedDataUrl: nextAnnotatedUrl,
+                    manualShapes: mergedShapes,
+                    deletedShapeIds: Array.from(existingDeleted),
+                    detectedCount: nextTotal,
+                  }
+                })
+              )
+
+              const totalsByYear = new Map(
+                nextHist.map((h) => [String(h.year), h.detectedCount ?? 0])
+              )
+
               updateActiveItem((it) => ({
                 ...it,
-                histImages: it.histImages.map((h, i) =>
-                  i === targetIdx
-                    ? {
-                        ...h,
-                        annotatedDataUrl: mergedUrl,
-                        autoBoxes: remainingAutoBoxes,
-                        detectedCount: finalTotalCount,
-                      }
-                    : h
-                ),
+                histImages: nextHist,
                 occupancy: it.occupancy.map((row) =>
-                  String(row.year) === String(targetYear)
-                    ? { ...row, total: finalTotalCount }
+                  totalsByYear.has(String(row.year))
+                    ? { ...row, total: totalsByYear.get(String(row.year))! }
                     : row
                 ),
               }))
-              notify(`Imagem e contagem de ${targetYear} (Total: ${finalTotalCount}) atualizadas no relatório!`)
+              notify(
+                `Desenhos e contagem de ${targetYear} (Total: ${finalTotalCount}) aplicados e propagados para os anos seguintes!`
+              )
               setInspectorIdx(null)
             }}
             onClose={() => setInspectorIdx(null)}
