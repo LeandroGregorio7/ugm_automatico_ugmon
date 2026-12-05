@@ -43,6 +43,8 @@ export interface InterferenceResult {
   legendColor?: string
   legendOutlineColor?: string
   legendLabel?: string
+  legendItems?: Array<{ color: string; outlineColor: string; label: string; isMatched?: boolean }>
+  isJudicial?: boolean
   featureCount: number
   source: string
   selected: boolean
@@ -61,6 +63,8 @@ export interface HistoricalImage {
   dataUrl: string
   annotatedDataUrl?: string
   detectedCount?: number
+  cleanBgDataUrl?: string
+  autoBoxes?: Array<{ x: number; y: number; w: number; h: number; confidence: number }>
   label: string
 }
 
