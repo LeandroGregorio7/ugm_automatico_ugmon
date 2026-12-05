@@ -81,15 +81,15 @@ export interface ConfidenceProfileAnalysis {
 
 export const DEFAULT_DETECTION_OPTIONS: DetectionOptions = {
   minConfidence: 0.56,
-  minAreaPx: 16,
+  minAreaPx: 32,
   maxAreaPx: 28000,
-  minRectangularity: 0.52,
+  minRectangularity: 0.44,
   minEdgeContrast: 0.16,
   enabledColors: { branco: true, cinza: true, laranja: true },
   borderColor: 'none',
 }
 
-function loadImage(dataUrl: string): Promise<HTMLImageElement> {
+export function loadImage(dataUrl: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image()
     img.crossOrigin = 'anonymous'
@@ -172,7 +172,7 @@ function pointInPolygon(px: number, py: number, poly: Array<[number, number]>): 
  * Extracts drawn polygons and optionally aligns their IDs (Área 1..N) to referencePolygons
  * from the first year so Área 5 and Área 6 never swap across years.
  */
-function extractDrawnPolygons(
+export function extractDrawnPolygons(
   data: Uint8ClampedArray,
   targetW: number,
   targetH: number,
@@ -494,7 +494,7 @@ function simplifyPolygon(pts: Array<{ x: number; y: number }>, epsilon: number):
  * Extracts exact outer boundary polygon of a connected roof component using Moore-Neighbor tracing
  * + Douglas-Peucker simplification (gives real rotated/L-shaped roof silhouettes, never clunky BBoxes!).
  */
-function extractComponentPolygon(
+export function extractComponentPolygon(
   xs: number[],
   ys: number[],
   minX: number,
@@ -564,7 +564,7 @@ function extractComponentPolygon(
 /**
  * Draws a segmented roof polygon with translucent fill, crisp contour stroke, and confidence badge right beside it.
  */
-function drawSegmentedRoof(
+export function drawSegmentedRoof(
   ctx: CanvasRenderingContext2D,
   polygon: Array<{ x: number; y: number }>,
   confidence: number,
@@ -878,27 +878,24 @@ async function extractBuildingCandidates(
     const meanX = xs.reduce((a, b) => a + b, 0) / area
     const meanY = ys.reduce((a, b) => a + b, 0) / area
 
-    // User-controlled Oriented Square/Rectangle Shape Filter
+    // User-controlled Oriented Square/Rectangle Shape Filter (large L-shaped/galpão roofs >= 200px² get relaxed floor)
     const { rectangularity, aspect } = computeOrientedRectangleMetrics(xs, ys, meanX, meanY)
-    if (rectangularity < minRectangularity || aspect > 3.4) continue
+    const effectiveMinRect = area >= 200 ? Math.max(0.30, minRectangularity - 0.16) : minRectangularity
+    if (rectangularity < effectiveMinRect || aspect > 4.2) continue
 
-    // User-controlled Perimeter Edge Contrast (Sobel) + Exterior-Ring Luminance Step (rejects flat dirt clearings!)
+    // User-controlled Perimeter Edge Contrast (Sobel) (large roofs have slightly lower avg edge due to long perimeter)
     const avgBoundaryEdge = boundaryEdgeSum / Math.max(1, boundaryCount)
-    if (avgBoundaryEdge < minEdgeContrast) continue
+    const effectiveMinEdge = area >= 200 ? Math.max(0.08, minEdgeContrast * 0.75) : minEdgeContrast
+    if (avgBoundaryEdge < effectiveMinEdge) continue
 
-    // Reject sparse grass clearings (high greenish pixel ratio inside bounding box)
-    let greenInside = 0
-    let boxPx = 0
-    for (let by = minY; by <= maxY; by += 2) {
-      const brow = by * targetW
-      for (let bx = minX; bx <= maxX; bx += 2) {
-        const bp = (brow + bx) * 4
-        const exgBox = (2 * data[bp + 1] - data[bp] - data[bp + 2]) / 255
-        if (exgBox > 0.04) greenInside++
-        boxPx++
-      }
+    // Reject sparse grass clearings strictly on the ACTUAL component pixels (never axis-aligned corners!)
+    let greenPixels = 0
+    for (let k = 0; k < area; k++) {
+      const bp = (ys[k] * targetW + xs[k]) * 4
+      const exgPx = (2 * data[bp + 1] - data[bp] - data[bp + 2]) / 255
+      if (exgPx > 0.05) greenPixels++
     }
-    if (boxPx > 0 && greenInside / boxPx > 0.24) continue
+    if (greenPixels / area > 0.22) continue
 
     const grayMean = graySum / area
     const grayStd = Math.sqrt(Math.max(0, graySqSum / area - grayMean * grayMean))
