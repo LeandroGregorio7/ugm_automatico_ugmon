@@ -21,6 +21,7 @@ export interface AutoBoxItem {
   w: number
   h: number
   confidence: number
+  polygon?: Array<{ x: number; y: number }>
 }
 
 interface DrawnShape {
@@ -166,20 +167,47 @@ export default function ImageAnnotationEditor({
     ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height)
     ctx.drawImage(bg, 0, 0, ctx.canvas.width, ctx.canvas.height)
 
-    // Render erasable automatic bounding boxes
+    // Render erasable automatic roof segments (polygons + confidence badge, no BBox!)
     if (usingCleanBg) {
       ctx.save()
-      ctx.lineWidth = 1.8
       ctx.font = 'bold 10px Arial, sans-serif'
       for (const b of autoBoxes) {
-        ctx.strokeStyle = 'rgba(34, 211, 238, 0.85)'
-        ctx.strokeRect(b.x + 1, b.y + 1, Math.max(2, b.w - 2), Math.max(2, b.h - 2))
+        const poly =
+          b.polygon && b.polygon.length >= 3
+            ? b.polygon
+            : [
+                { x: b.x, y: b.y },
+                { x: b.x + b.w, y: b.y },
+                { x: b.x + b.w, y: b.y + b.h },
+                { x: b.x, y: b.y + b.h },
+              ]
+        ctx.beginPath()
+        ctx.moveTo(poly[0].x, poly[0].y)
+        for (let i = 1; i < poly.length; i++) ctx.lineTo(poly[i].x, poly[i].y)
+        ctx.closePath()
+        ctx.fillStyle = 'rgba(239, 68, 68, 0.22)'
+        ctx.fill()
+        ctx.lineJoin = 'round'
+        ctx.lineWidth = 2.6
+        ctx.strokeStyle = 'rgba(34, 211, 238, 0.90)'
+        ctx.stroke()
+        ctx.lineWidth = 1.5
         ctx.strokeStyle = '#EF4444'
-        ctx.strokeRect(b.x, b.y, b.w, b.h)
-        ctx.fillStyle = 'rgba(0, 0, 0, 0.7)'
-        ctx.fillRect(b.x, Math.max(30, b.y - 11), 24, 11)
+        ctx.stroke()
+
+        let topPt = poly[0]
+        for (const pt of poly) {
+          if (pt.y < topPt.y || (pt.y === topPt.y && pt.x < topPt.x)) topPt = pt
+        }
+        const lbl = b.confidence.toFixed(2)
+        const pillW = Math.ceil(ctx.measureText(lbl).width) + 6
+        const px = Math.max(2, topPt.x - Math.round(pillW / 2))
+        const py = Math.max(32, topPt.y - 14)
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.78)'
+        ctx.fillRect(px, py, pillW, 13)
         ctx.fillStyle = '#FACC15'
-        ctx.fillText(b.confidence.toFixed(2), b.x + 2, Math.max(39, b.y - 2))
+        ctx.textAlign = 'left'
+        ctx.fillText(lbl, px + 3, py + 10)
       }
       ctx.restore()
     }
@@ -266,15 +294,37 @@ export default function ImageAnnotationEditor({
       return
     }
 
-    // 2. Check automatic bounding boxes (allows deleting false positives like soil clearings!)
+    // 2. Check automatic segmented roof polygons (point-in-polygon + edge proximity)
     if (usingCleanBg) {
-      const bIdx = autoBoxes.findIndex(
-        (b) =>
-          pt.x >= b.x - 6 &&
-          pt.x <= b.x + b.w + 6 &&
-          pt.y >= b.y - 12 &&
-          pt.y <= b.y + b.h + 6
-      )
+      const isPointInPoly = (p: { x: number; y: number }, poly: Array<{ x: number; y: number }>) => {
+        let inside = false
+        for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+          const xi = poly[i].x, yi = poly[i].y
+          const xj = poly[j].x, yj = poly[j].y
+          const intersect = yi > p.y !== yj > p.y && p.x < ((xj - xi) * (p.y - yi)) / (yj - yi + 1e-9) + xi
+          if (intersect) inside = !inside
+        }
+        return inside
+      }
+      const nearPolyEdge = (p: { x: number; y: number }, poly: Array<{ x: number; y: number }>, tol = 10) => {
+        for (let i = 0; i < poly.length; i++) {
+          const a = poly[i]
+          const b = poly[(i + 1) % poly.length]
+          const dx = b.x - a.x
+          const dy = b.y - a.y
+          const lenSq = dx * dx + dy * dy
+          const t = lenSq > 0 ? Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq)) : 0
+          if (Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy)) <= tol) return true
+        }
+        return false
+      }
+
+      const bIdx = autoBoxes.findIndex((b) => {
+        if (b.polygon && b.polygon.length >= 3) {
+          return isPointInPoly(pt, b.polygon) || nearPolyEdge(pt, b.polygon, 10)
+        }
+        return pt.x >= b.x - 6 && pt.x <= b.x + b.w + 6 && pt.y >= b.y - 12 && pt.y <= b.y + b.h + 6
+      })
       if (bIdx !== -1) {
         commitState(
           shapes,
@@ -362,7 +412,7 @@ export default function ImageAnnotationEditor({
   }
 
   const toolButtons: Array<{ key: DrawTool; label: string; icon: React.ReactNode }> = [
-    { key: 'eraser', label: 'Apagar BBox/Traço', icon: <Eraser className="w-3.5 h-3.5" /> },
+    { key: 'eraser', label: 'Apagar Segmento/Traço', icon: <Eraser className="w-3.5 h-3.5" /> },
     { key: 'rect', label: 'Retângulo', icon: <Square className="w-3.5 h-3.5" /> },
     { key: 'point', label: 'Ponto', icon: <MapPin className="w-3.5 h-3.5" /> },
     { key: 'polygon', label: 'Polígono', icon: <Pentagon className="w-3.5 h-3.5" /> },
