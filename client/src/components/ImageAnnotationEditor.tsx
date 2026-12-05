@@ -13,6 +13,7 @@ import {
   Undo2,
   X,
 } from 'lucide-react'
+import type { ManualAnnotationShape } from '@/types/ugm'
 
 export type DrawTool =
   | 'point'
@@ -119,26 +120,285 @@ export interface AutoBoxItem {
   polygon?: Array<{ x: number; y: number }>
 }
 
-interface DrawnShape {
-  id: string
-  tool: Exclude<DrawTool, 'eraser'>
-  color: string
-  lineWidth: number
-  points: Array<{ x: number; y: number }>
-  category: AnnotationCategoryKey
-  countsAsBuilding: boolean
-  labelText?: string
+interface EditorSnapshot {
+  shapes: ManualAnnotationShape[]
+  autoBoxes: AutoBoxItem[]
 }
 
-interface EditorSnapshot {
-  shapes: DrawnShape[]
-  autoBoxes: AutoBoxItem[]
+function drawLabelPill(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  x: number,
+  y: number,
+  accentColor: string,
+  fontPx: number
+) {
+  if (!text) return
+  ctx.save()
+  ctx.font = `bold ${fontPx}px Arial, sans-serif`
+  const padX = 7
+  const padY = 4
+  const tw = Math.ceil(ctx.measureText(text).width)
+  const boxW = tw + padX * 2
+  const boxH = fontPx + padY * 2
+  const bx = Math.max(4, Math.min(ctx.canvas.width - boxW - 4, x))
+  const by = Math.max(32, Math.min(ctx.canvas.height - boxH - 4, y - boxH))
+
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.86)'
+  ctx.fillRect(bx, by, boxW, boxH)
+  ctx.strokeStyle = accentColor
+  ctx.lineWidth = 1.6
+  ctx.strokeRect(bx, by, boxW, boxH)
+
+  ctx.fillStyle = accentColor === '#FFFFFF' ? '#FFFFFF' : '#F8FAFC'
+  ctx.textAlign = 'left'
+  ctx.textBaseline = 'top'
+  ctx.fillText(text, bx + padX, by + padY)
+  ctx.restore()
+}
+
+function getShapeAnchor(sh: ManualAnnotationShape): { x: number; y: number } {
+  if (sh.points.length === 0) return { x: 10, y: 40 }
+  if (sh.tool === 'text' || sh.tool === 'point') return sh.points[0]
+  let minY = sh.points[0].y
+  let bestX = sh.points[0].x
+  for (const p of sh.points) {
+    if (p.y < minY) {
+      minY = p.y
+      bestX = p.x
+    }
+  }
+  return { x: bestX, y: minY - 4 }
+}
+
+function drawShapeOnCtx(ctx: CanvasRenderingContext2D, sh: ManualAnnotationShape) {
+  if (sh.points.length === 0) return
+  ctx.save()
+  ctx.strokeStyle = sh.color
+  ctx.fillStyle = sh.color
+  ctx.lineWidth = sh.lineWidth
+  ctx.lineCap = 'round'
+  ctx.lineJoin = 'round'
+
+  const fontPx = sh.lineWidth <= 2 ? 12 : sh.lineWidth <= 3 ? 14 : 18
+
+  if (sh.tool === 'text') {
+    const p = sh.points[0]
+    drawLabelPill(ctx, sh.labelText || 'Observação', p.x, p.y, sh.color, fontPx)
+    ctx.restore()
+    return
+  }
+
+  if (sh.tool === 'point') {
+    const p = sh.points[0]
+    ctx.beginPath()
+    ctx.arc(p.x, p.y, Math.max(5, sh.lineWidth * 2), 0, Math.PI * 2)
+    ctx.fill()
+    ctx.strokeStyle = '#FFFFFF'
+    ctx.lineWidth = 2
+    ctx.stroke()
+  } else if (sh.tool === 'line' && sh.points.length >= 2) {
+    const [p1, p2] = [sh.points[0], sh.points[sh.points.length - 1]]
+    ctx.beginPath()
+    ctx.moveTo(p1.x, p1.y)
+    ctx.lineTo(p2.x, p2.y)
+    ctx.stroke()
+  } else if (sh.tool === 'rect' && sh.points.length >= 2) {
+    const [p1, p2] = [sh.points[0], sh.points[sh.points.length - 1]]
+    const x = Math.min(p1.x, p2.x)
+    const y = Math.min(p1.y, p2.y)
+    const w = Math.abs(p2.x - p1.x)
+    const h = Math.abs(p2.y - p1.y)
+    ctx.fillStyle = `${sh.color}28`
+    ctx.fillRect(x, y, w, h)
+    ctx.strokeRect(x, y, w, h)
+  } else if (sh.tool === 'circle' && sh.points.length >= 2) {
+    const [p1, p2] = [sh.points[0], sh.points[sh.points.length - 1]]
+    const r = Math.hypot(p2.x - p1.x, p2.y - p1.y)
+    ctx.beginPath()
+    ctx.arc(p1.x, p1.y, r, 0, Math.PI * 2)
+    ctx.fillStyle = `${sh.color}28`
+    ctx.fill()
+    ctx.stroke()
+  } else if (sh.tool === 'freehand' && sh.points.length >= 2) {
+    ctx.beginPath()
+    ctx.moveTo(sh.points[0].x, sh.points[0].y)
+    for (let i = 1; i < sh.points.length; i++) ctx.lineTo(sh.points[i].x, sh.points[i].y)
+    ctx.stroke()
+  } else if (sh.tool === 'polygon' && sh.points.length >= 2) {
+    ctx.beginPath()
+    ctx.moveTo(sh.points[0].x, sh.points[0].y)
+    for (let i = 1; i < sh.points.length; i++) ctx.lineTo(sh.points[i].x, sh.points[i].y)
+    ctx.closePath()
+    ctx.fillStyle = `${sh.color}28`
+    ctx.fill()
+    ctx.stroke()
+  }
+
+  if (sh.labelText) {
+    const anchor = getShapeAnchor(sh)
+    drawLabelPill(ctx, sh.labelText, anchor.x, anchor.y, sh.color, Math.max(11, fontPx - 2))
+  }
+  ctx.restore()
+}
+
+function drawSceneOnCtx(
+  ctx: CanvasRenderingContext2D,
+  bg: HTMLImageElement,
+  autoBoxes: AutoBoxItem[],
+  shapes: ManualAnnotationShape[],
+  footerNote: string,
+  yearLabel: string,
+  usingCleanBg: boolean,
+  includeTopBanner: boolean,
+  draftShape?: ManualAnnotationShape | null,
+  polyPoints?: Array<{ x: number; y: number }>,
+  activeColor = '#EF4444',
+  activeLineWidth = 3
+) {
+  ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height)
+  ctx.drawImage(bg, 0, 0, ctx.canvas.width, ctx.canvas.height)
+
+  if (usingCleanBg) {
+    ctx.save()
+    ctx.font = 'bold 10px Arial, sans-serif'
+    for (const b of autoBoxes) {
+      const poly =
+        b.polygon && b.polygon.length >= 3
+          ? b.polygon
+          : [
+              { x: b.x, y: b.y },
+              { x: b.x + b.w, y: b.y },
+              { x: b.x + b.w, y: b.y + b.h },
+              { x: b.x, y: b.y + b.h },
+            ]
+      ctx.beginPath()
+      ctx.moveTo(poly[0].x, poly[0].y)
+      for (let i = 1; i < poly.length; i++) ctx.lineTo(poly[i].x, poly[i].y)
+      ctx.closePath()
+      ctx.fillStyle = 'rgba(239, 68, 68, 0.22)'
+      ctx.fill()
+      ctx.lineJoin = 'round'
+      ctx.lineWidth = 2.6
+      ctx.strokeStyle = 'rgba(34, 211, 238, 0.90)'
+      ctx.stroke()
+      ctx.lineWidth = 1.5
+      ctx.strokeStyle = '#EF4444'
+      ctx.stroke()
+
+      let topPt = poly[0]
+      for (const pt of poly) {
+        if (pt.y < topPt.y || (pt.y === topPt.y && pt.x < topPt.x)) topPt = pt
+      }
+      const lbl = b.confidence.toFixed(2)
+      const pillW = Math.ceil(ctx.measureText(lbl).width) + 6
+      const px = Math.max(2, topPt.x - Math.round(pillW / 2))
+      const py = Math.max(32, topPt.y - 14)
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.78)'
+      ctx.fillRect(px, py, pillW, 13)
+      ctx.fillStyle = '#FACC15'
+      ctx.textAlign = 'left'
+      ctx.fillText(lbl, px + 3, py + 10)
+    }
+    ctx.restore()
+  }
+
+  shapes.forEach((sh) => drawShapeOnCtx(ctx, sh))
+  if (draftShape) drawShapeOnCtx(ctx, draftShape)
+
+  if (polyPoints && polyPoints.length > 0) {
+    ctx.save()
+    ctx.strokeStyle = activeColor
+    ctx.lineWidth = activeLineWidth
+    ctx.setLineDash([5, 4])
+    ctx.beginPath()
+    ctx.moveTo(polyPoints[0].x, polyPoints[0].y)
+    for (let i = 1; i < polyPoints.length; i++) ctx.lineTo(polyPoints[i].x, polyPoints[i].y)
+    ctx.stroke()
+    ctx.setLineDash([])
+    polyPoints.forEach((pt) => {
+      ctx.fillStyle = '#FACC15'
+      ctx.beginPath()
+      ctx.arc(pt.x, pt.y, 4, 0, Math.PI * 2)
+      ctx.fill()
+    })
+    ctx.restore()
+  }
+
+  const trimmedFooter = footerNote.trim()
+  if (trimmedFooter) {
+    ctx.save()
+    const barH = 28
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.86)'
+    ctx.fillRect(0, ctx.canvas.height - barH, ctx.canvas.width, barH)
+    ctx.fillStyle = '#FDE047'
+    ctx.font = 'bold 12px Arial, sans-serif'
+    ctx.textAlign = 'left'
+    ctx.textBaseline = 'middle'
+    ctx.fillText(`Obs.: ${trimmedFooter}`, 10, ctx.canvas.height - barH / 2)
+    ctx.restore()
+  }
+
+  if (includeTopBanner && usingCleanBg) {
+    const manualBuildings = shapes.filter((sh) => sh.countsAsBuilding).length
+    const occurrences = shapes.filter((sh) => !sh.countsAsBuilding).length
+    const total = autoBoxes.length + manualBuildings
+    ctx.save()
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.84)'
+    ctx.fillRect(0, 0, ctx.canvas.width, 30)
+    ctx.fillStyle = '#FFFFFF'
+    ctx.font = 'bold 13px Arial, sans-serif'
+    ctx.textAlign = 'left'
+    const occTag = occurrences > 0 ? ` • ${occurrences} anotaç.` : ''
+    ctx.fillText(
+      `Ano ${yearLabel} — Revisado (${autoBoxes.length} auto + ${manualBuildings} edif.${occTag})`,
+      10,
+      20
+    )
+    ctx.textAlign = 'right'
+    ctx.fillStyle = '#FACC15'
+    ctx.fillText(`Total: ${total}`, ctx.canvas.width - 10, 20)
+    ctx.restore()
+  }
+}
+
+/**
+ * Renders a historical image composite off-screen (used when propagating manual shapes across subsequent years).
+ */
+export async function renderCompositeAnnotatedImage(
+  bgDataUrl: string,
+  yearLabel: string,
+  autoBoxes: AutoBoxItem[],
+  shapes: ManualAnnotationShape[],
+  footerNote: string,
+  usingCleanBg: boolean
+): Promise<string> {
+  return new Promise((resolve) => {
+    const img = new Image()
+    img.crossOrigin = 'anonymous'
+    img.onload = () => {
+      const canvas = document.createElement('canvas')
+      canvas.width = img.naturalWidth || 960
+      canvas.height = img.naturalHeight || 600
+      const ctx = canvas.getContext('2d')
+      if (!ctx) {
+        resolve(bgDataUrl)
+        return
+      }
+      drawSceneOnCtx(ctx, img, autoBoxes, shapes, footerNote, yearLabel, usingCleanBg, true)
+      resolve(canvas.toDataURL('image/jpeg', 0.92))
+    }
+    img.onerror = () => resolve(bgDataUrl)
+    img.src = bgDataUrl
+  })
 }
 
 interface ImageAnnotationEditorProps {
   imageUrl: string
   cleanBgUrl?: string
   initialAutoBoxes?: AutoBoxItem[]
+  initialShapes?: ManualAnnotationShape[]
+  initialFooterNote?: string
   yearLabel: string
   title: string
   statsBadge?: string
@@ -146,7 +406,14 @@ interface ImageAnnotationEditorProps {
   hasNext: boolean
   onPrev: () => void
   onNext: () => void
-  onApply: (mergedDataUrl: string, finalTotalCount: number, remainingAutoBoxes: AutoBoxItem[]) => void
+  onApply: (
+    mergedDataUrl: string,
+    finalTotalCount: number,
+    remainingAutoBoxes: AutoBoxItem[],
+    savedShapes: ManualAnnotationShape[],
+    savedFooterNote: string,
+    deletedShapeIds: string[]
+  ) => void
   onClose: () => void
 }
 
@@ -154,6 +421,8 @@ export default function ImageAnnotationEditor({
   imageUrl,
   cleanBgUrl,
   initialAutoBoxes,
+  initialShapes,
+  initialFooterNote,
   yearLabel,
   title,
   hasPrev,
@@ -166,6 +435,8 @@ export default function ImageAnnotationEditor({
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const bgImgRef = useRef<HTMLImageElement | null>(null)
   const labelInputRef = useRef<HTMLInputElement | null>(null)
+  const loadedKeyRef = useRef<string>('')
+  const initialShapeIdsRef = useRef<string[]>([])
 
   const [imgSize, setImgSize] = useState<{ w: number; h: number }>({ w: 960, h: 600 })
   const [zoom, setZoom] = useState<number>(150)
@@ -175,13 +446,13 @@ export default function ImageAnnotationEditor({
   const [lineWidth, setLineWidth] = useState<number>(3)
   const [customLabel, setCustomLabel] = useState<string>('')
   const [showShapeLabel, setShowShapeLabel] = useState<boolean>(false)
-  const [footerNote, setFooterNote] = useState<string>('')
+  const [footerNote, setFooterNote] = useState<string>(initialFooterNote || '')
 
-  const [shapes, setShapes] = useState<DrawnShape[]>([])
+  const [shapes, setShapes] = useState<ManualAnnotationShape[]>(initialShapes || [])
   const [autoBoxes, setAutoBoxes] = useState<AutoBoxItem[]>(initialAutoBoxes || [])
   const [undoStack, setUndoStack] = useState<EditorSnapshot[]>([])
   const [redoStack, setRedoStack] = useState<EditorSnapshot[]>([])
-  const [draftShape, setDraftShape] = useState<DrawnShape | null>(null)
+  const [draftShape, setDraftShape] = useState<ManualAnnotationShape | null>(null)
   const [polyPoints, setPolyPoints] = useState<Array<{ x: number; y: number }>>([])
   const isDrawingRef = useRef(false)
 
@@ -191,13 +462,19 @@ export default function ImageAnnotationEditor({
     CATEGORY_PRESETS.find((p) => p.key === category) || CATEGORY_PRESETS[0]
 
   useEffect(() => {
-    setShapes([])
-    setAutoBoxes(initialAutoBoxes || [])
+    const loadKey = `${yearLabel}::${activeBgSrc}`
+    if (loadedKeyRef.current === loadKey) return
+    loadedKeyRef.current = loadKey
+
+    const startShapes = initialShapes ? [...initialShapes] : []
+    initialShapeIdsRef.current = startShapes.map((s) => s.id)
+    setShapes(startShapes)
+    setAutoBoxes(initialAutoBoxes ? [...initialAutoBoxes] : [])
     setUndoStack([])
     setRedoStack([])
     setDraftShape(null)
     setPolyPoints([])
-    setFooterNote('')
+    setFooterNote(initialFooterNote || '')
 
     const img = new Image()
     img.crossOrigin = 'anonymous'
@@ -206,7 +483,7 @@ export default function ImageAnnotationEditor({
       setImgSize({ w: img.naturalWidth || 960, h: img.naturalHeight || 600 })
     }
     img.src = activeBgSrc
-  }, [activeBgSrc, initialAutoBoxes])
+  }, [yearLabel, activeBgSrc, initialAutoBoxes, initialShapes, initialFooterNote])
 
   const handleSelectCategory = (preset: CategoryPreset) => {
     setCategory(preset.key)
@@ -226,243 +503,31 @@ export default function ImageAnnotationEditor({
     return trimmed || activePreset.label
   }
 
-  const drawLabelPill = (
-    ctx: CanvasRenderingContext2D,
-    text: string,
-    x: number,
-    y: number,
-    accentColor: string,
-    fontPx: number
-  ) => {
-    if (!text) return
-    ctx.save()
-    ctx.font = `bold ${fontPx}px Arial, sans-serif`
-    const padX = 7
-    const padY = 4
-    const tw = Math.ceil(ctx.measureText(text).width)
-    const boxW = tw + padX * 2
-    const boxH = fontPx + padY * 2
-    const bx = Math.max(4, Math.min(ctx.canvas.width - boxW - 4, x))
-    const by = Math.max(32, Math.min(ctx.canvas.height - boxH - 4, y - boxH))
-
-    ctx.fillStyle = 'rgba(15, 23, 42, 0.86)'
-    ctx.fillRect(bx, by, boxW, boxH)
-    ctx.strokeStyle = accentColor
-    ctx.lineWidth = 1.6
-    ctx.strokeRect(bx, by, boxW, boxH)
-
-    ctx.fillStyle = accentColor === '#FFFFFF' ? '#FFFFFF' : '#F8FAFC'
-    ctx.textAlign = 'left'
-    ctx.textBaseline = 'top'
-    ctx.fillText(text, bx + padX, by + padY)
-    ctx.restore()
-  }
-
-  const getShapeAnchor = (sh: DrawnShape): { x: number; y: number } => {
-    if (sh.points.length === 0) return { x: 10, y: 40 }
-    if (sh.tool === 'text' || sh.tool === 'point') return sh.points[0]
-    let minY = sh.points[0].y
-    let bestX = sh.points[0].x
-    for (const p of sh.points) {
-      if (p.y < minY) {
-        minY = p.y
-        bestX = p.x
-      }
-    }
-    return { x: bestX, y: minY - 4 }
-  }
-
-  const drawShapeOnCtx = (ctx: CanvasRenderingContext2D, sh: DrawnShape) => {
-    if (sh.points.length === 0) return
-    ctx.save()
-    ctx.strokeStyle = sh.color
-    ctx.fillStyle = sh.color
-    ctx.lineWidth = sh.lineWidth
-    ctx.lineCap = 'round'
-    ctx.lineJoin = 'round'
-
-    const fontPx = sh.lineWidth <= 2 ? 12 : sh.lineWidth <= 3 ? 14 : 18
-
-    if (sh.tool === 'text') {
-      const p = sh.points[0]
-      drawLabelPill(ctx, sh.labelText || 'Observação', p.x, p.y, sh.color, fontPx)
-      ctx.restore()
-      return
-    }
-
-    if (sh.tool === 'point') {
-      const p = sh.points[0]
-      ctx.beginPath()
-      ctx.arc(p.x, p.y, Math.max(5, sh.lineWidth * 2), 0, Math.PI * 2)
-      ctx.fill()
-      ctx.strokeStyle = '#FFFFFF'
-      ctx.lineWidth = 2
-      ctx.stroke()
-    } else if (sh.tool === 'line' && sh.points.length >= 2) {
-      const [p1, p2] = [sh.points[0], sh.points[sh.points.length - 1]]
-      ctx.beginPath()
-      ctx.moveTo(p1.x, p1.y)
-      ctx.lineTo(p2.x, p2.y)
-      ctx.stroke()
-    } else if (sh.tool === 'rect' && sh.points.length >= 2) {
-      const [p1, p2] = [sh.points[0], sh.points[sh.points.length - 1]]
-      const x = Math.min(p1.x, p2.x)
-      const y = Math.min(p1.y, p2.y)
-      const w = Math.abs(p2.x - p1.x)
-      const h = Math.abs(p2.y - p1.y)
-      ctx.fillStyle = `${sh.color}28`
-      ctx.fillRect(x, y, w, h)
-      ctx.strokeRect(x, y, w, h)
-    } else if (sh.tool === 'circle' && sh.points.length >= 2) {
-      const [p1, p2] = [sh.points[0], sh.points[sh.points.length - 1]]
-      const r = Math.hypot(p2.x - p1.x, p2.y - p1.y)
-      ctx.beginPath()
-      ctx.arc(p1.x, p1.y, r, 0, Math.PI * 2)
-      ctx.fillStyle = `${sh.color}28`
-      ctx.fill()
-      ctx.stroke()
-    } else if (sh.tool === 'freehand' && sh.points.length >= 2) {
-      ctx.beginPath()
-      ctx.moveTo(sh.points[0].x, sh.points[0].y)
-      for (let i = 1; i < sh.points.length; i++) ctx.lineTo(sh.points[i].x, sh.points[i].y)
-      ctx.stroke()
-    } else if (sh.tool === 'polygon' && sh.points.length >= 2) {
-      ctx.beginPath()
-      ctx.moveTo(sh.points[0].x, sh.points[0].y)
-      for (let i = 1; i < sh.points.length; i++) ctx.lineTo(sh.points[i].x, sh.points[i].y)
-      ctx.closePath()
-      ctx.fillStyle = `${sh.color}28`
-      ctx.fill()
-      ctx.stroke()
-    }
-
-    if (sh.labelText) {
-      const anchor = getShapeAnchor(sh)
-      drawLabelPill(ctx, sh.labelText, anchor.x, anchor.y, sh.color, Math.max(11, fontPx - 2))
-    }
-    ctx.restore()
-  }
-
   const manualBuildingCount = shapes.filter((sh) => sh.countsAsBuilding).length
   const occurrenceCount = shapes.filter((sh) => !sh.countsAsBuilding).length
   const totalCount = autoBoxes.length + manualBuildingCount
 
-  const renderAll = (ctx: CanvasRenderingContext2D, includeTopBanner: boolean) => {
-    const bg = bgImgRef.current
-    if (!bg) return
-    ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height)
-    ctx.drawImage(bg, 0, 0, ctx.canvas.width, ctx.canvas.height)
-
-    // Render erasable automatic roof segments (polygons + confidence badge, no BBox!)
-    if (usingCleanBg) {
-      ctx.save()
-      ctx.font = 'bold 10px Arial, sans-serif'
-      for (const b of autoBoxes) {
-        const poly =
-          b.polygon && b.polygon.length >= 3
-            ? b.polygon
-            : [
-                { x: b.x, y: b.y },
-                { x: b.x + b.w, y: b.y },
-                { x: b.x + b.w, y: b.y + b.h },
-                { x: b.x, y: b.y + b.h },
-              ]
-        ctx.beginPath()
-        ctx.moveTo(poly[0].x, poly[0].y)
-        for (let i = 1; i < poly.length; i++) ctx.lineTo(poly[i].x, poly[i].y)
-        ctx.closePath()
-        ctx.fillStyle = 'rgba(239, 68, 68, 0.22)'
-        ctx.fill()
-        ctx.lineJoin = 'round'
-        ctx.lineWidth = 2.6
-        ctx.strokeStyle = 'rgba(34, 211, 238, 0.90)'
-        ctx.stroke()
-        ctx.lineWidth = 1.5
-        ctx.strokeStyle = '#EF4444'
-        ctx.stroke()
-
-        let topPt = poly[0]
-        for (const pt of poly) {
-          if (pt.y < topPt.y || (pt.y === topPt.y && pt.x < topPt.x)) topPt = pt
-        }
-        const lbl = b.confidence.toFixed(2)
-        const pillW = Math.ceil(ctx.measureText(lbl).width) + 6
-        const px = Math.max(2, topPt.x - Math.round(pillW / 2))
-        const py = Math.max(32, topPt.y - 14)
-        ctx.fillStyle = 'rgba(0, 0, 0, 0.78)'
-        ctx.fillRect(px, py, pillW, 13)
-        ctx.fillStyle = '#FACC15'
-        ctx.textAlign = 'left'
-        ctx.fillText(lbl, px + 3, py + 10)
-      }
-      ctx.restore()
-    }
-
-    shapes.forEach((sh) => drawShapeOnCtx(ctx, sh))
-    if (draftShape) drawShapeOnCtx(ctx, draftShape)
-
-    if (polyPoints.length > 0) {
-      ctx.save()
-      ctx.strokeStyle = color
-      ctx.lineWidth = lineWidth
-      ctx.setLineDash([5, 4])
-      ctx.beginPath()
-      ctx.moveTo(polyPoints[0].x, polyPoints[0].y)
-      for (let i = 1; i < polyPoints.length; i++) ctx.lineTo(polyPoints[i].x, polyPoints[i].y)
-      ctx.stroke()
-      ctx.setLineDash([])
-      polyPoints.forEach((pt) => {
-        ctx.fillStyle = '#FACC15'
-        ctx.beginPath()
-        ctx.arc(pt.x, pt.y, 4, 0, Math.PI * 2)
-        ctx.fill()
-      })
-      ctx.restore()
-    }
-
-    // Optional footer observation bar on the image
-    const trimmedFooter = footerNote.trim()
-    if (trimmedFooter) {
-      ctx.save()
-      const barH = 28
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.86)'
-      ctx.fillRect(0, ctx.canvas.height - barH, ctx.canvas.width, barH)
-      ctx.fillStyle = '#FDE047'
-      ctx.font = 'bold 12px Arial, sans-serif'
-      ctx.textAlign = 'left'
-      ctx.textBaseline = 'middle'
-      ctx.fillText(`Obs.: ${trimmedFooter}`, 10, ctx.canvas.height - barH / 2)
-      ctx.restore()
-    }
-
-    if (includeTopBanner && usingCleanBg) {
-      ctx.save()
-      ctx.fillStyle = 'rgba(0, 0, 0, 0.84)'
-      ctx.fillRect(0, 0, ctx.canvas.width, 30)
-      ctx.fillStyle = '#FFFFFF'
-      ctx.font = 'bold 13px Arial, sans-serif'
-      ctx.textAlign = 'left'
-      const occTag = occurrenceCount > 0 ? ` • ${occurrenceCount} anotaç.` : ''
-      ctx.fillText(
-        `Ano ${yearLabel} — Revisado (${autoBoxes.length} auto + ${manualBuildingCount} edif.${occTag})`,
-        10,
-        20
-      )
-      ctx.textAlign = 'right'
-      ctx.fillStyle = '#FACC15'
-      ctx.fillText(`Total: ${totalCount}`, ctx.canvas.width - 10, 20)
-      ctx.restore()
-    }
-  }
-
   useEffect(() => {
     const canvas = canvasRef.current
-    if (!canvas || !bgImgRef.current) return
+    const bg = bgImgRef.current
+    if (!canvas || !bg) return
     const ctx = canvas.getContext('2d')
     if (!ctx) return
-    renderAll(ctx, false)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [imgSize, shapes, autoBoxes, draftShape, polyPoints, color, lineWidth, footerNote])
+    drawSceneOnCtx(
+      ctx,
+      bg,
+      autoBoxes,
+      shapes,
+      footerNote,
+      yearLabel,
+      usingCleanBg,
+      false,
+      draftShape,
+      polyPoints,
+      color,
+      lineWidth
+    )
+  }, [imgSize, shapes, autoBoxes, draftShape, polyPoints, color, lineWidth, footerNote, yearLabel, usingCleanBg])
 
   const getCanvasPos = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current!
@@ -473,7 +538,7 @@ export default function ImageAnnotationEditor({
     }
   }
 
-  const commitState = (nextShapes: DrawnShape[], nextAutoBoxes: AutoBoxItem[]) => {
+  const commitState = (nextShapes: ManualAnnotationShape[], nextAutoBoxes: AutoBoxItem[]) => {
     setUndoStack((u) => [...u, { shapes, autoBoxes }])
     setRedoStack([])
     setShapes(nextShapes)
@@ -511,7 +576,6 @@ export default function ImageAnnotationEditor({
       return false
     }
 
-    // 1. First check manual shapes (buildings, occurrences, and text labels)
     const sIdx = shapes.findIndex((sh) => {
       if (sh.tool === 'text' && sh.points.length >= 1) {
         const p = sh.points[0]
@@ -543,7 +607,6 @@ export default function ImageAnnotationEditor({
       return
     }
 
-    // 2. Check automatic segmented roof polygons (point-in-polygon + edge proximity)
     if (usingCleanBg) {
       const bIdx = autoBoxes.findIndex((b) => {
         if (b.polygon && b.polygon.length >= 3) {
@@ -572,7 +635,7 @@ export default function ImageAnnotationEditor({
         [
           ...shapes,
           {
-            id: String(Date.now()),
+            id: `sh_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
             tool: 'text',
             color,
             lineWidth,
@@ -591,7 +654,7 @@ export default function ImageAnnotationEditor({
         [
           ...shapes,
           {
-            id: String(Date.now()),
+            id: `sh_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
             tool: 'point',
             color,
             lineWidth,
@@ -611,7 +674,7 @@ export default function ImageAnnotationEditor({
     }
     isDrawingRef.current = true
     setDraftShape({
-      id: String(Date.now()),
+      id: `sh_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       tool,
       color,
       lineWidth,
@@ -648,7 +711,7 @@ export default function ImageAnnotationEditor({
       [
         ...shapes,
         {
-          id: String(Date.now()),
+          id: `sh_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           tool: 'polygon',
           color,
           lineWidth,
@@ -683,11 +746,40 @@ export default function ImageAnnotationEditor({
 
   const handleApplyToReport = () => {
     const canvas = canvasRef.current
-    if (!canvas) return
+    const bg = bgImgRef.current
+    if (!canvas || !bg) return
+
+    // Auto-close any unfinished polygon (>= 3 points) so it is NEVER lost on Apply!
+    const finalShapes: ManualAnnotationShape[] =
+      polyPoints.length >= 3
+        ? [
+            ...shapes,
+            {
+              id: `sh_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              tool: 'polygon',
+              color,
+              lineWidth,
+              points: polyPoints,
+              category,
+              countsAsBuilding: activePreset.countsAsBuilding,
+              labelText: resolveActiveLabelText('polygon'),
+            },
+          ]
+        : shapes
+
+    const finalManualBuildings = finalShapes.filter((sh) => sh.countsAsBuilding).length
+    const finalTotal = autoBoxes.length + finalManualBuildings
+
+    const remainingIds = new Set(finalShapes.map((s) => s.id))
+    const deletedShapeIds = initialShapeIdsRef.current.filter((id) => !remainingIds.has(id))
+
     const ctx = canvas.getContext('2d')
-    if (ctx) renderAll(ctx, true)
+    if (ctx) {
+      drawSceneOnCtx(ctx, bg, autoBoxes, finalShapes, footerNote, yearLabel, usingCleanBg, true)
+    }
     const mergedUrl = canvas.toDataURL('image/jpeg', 0.92)
-    onApply(mergedUrl, totalCount, autoBoxes)
+    setPolyPoints([])
+    onApply(mergedUrl, finalTotal, autoBoxes, finalShapes, footerNote, deletedShapeIds)
   }
 
   const toolButtons: Array<{ key: DrawTool; label: string; icon: React.ReactNode }> = [
@@ -784,7 +876,7 @@ export default function ImageAnnotationEditor({
                 onClick={finishPolygon}
                 className="px-2.5 py-1 rounded bg-emerald-600 text-white text-[11px] font-bold hover:bg-emerald-700"
               >
-                Fechar Polígono
+                Fechar Polígono ({polyPoints.length})
               </button>
             )}
           </div>
@@ -836,7 +928,7 @@ export default function ImageAnnotationEditor({
           </div>
         </div>
 
-        {/* Row 2: Class / Occurrence type + Custom Label + Footer Observation */}
+        {/* Row 2: Class / Occurrence type + Custom Label */}
         <div className="bg-slate-50 border-b border-slate-200 px-3 py-1.5 flex flex-wrap items-center gap-2 text-[11px] shrink-0">
           <span className="font-bold text-slate-600">Tipo do desenho:</span>
           <div className="flex flex-wrap items-center gap-1">
@@ -927,7 +1019,7 @@ export default function ImageAnnotationEditor({
               : tool === 'text'
               ? 'Clique na imagem para inserir o rótulo de texto.'
               : tool === 'polygon'
-              ? 'Clique para adicionar vértices e dê duplo clique (ou Fechar Polígono) para concluir.'
+              ? 'Clique nos vértices e depois em Fechar Polígono (ou direto em Aplicar no Relatório).'
               : 'Arraste sobre a imagem para vetorizar.'}
           </span>
         </div>
