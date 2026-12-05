@@ -15,6 +15,14 @@ import {
 
 export type DrawTool = 'point' | 'line' | 'rect' | 'circle' | 'polygon' | 'freehand' | 'eraser'
 
+export interface AutoBoxItem {
+  x: number
+  y: number
+  w: number
+  h: number
+  confidence: number
+}
+
 interface DrawnShape {
   id: string
   tool: Exclude<DrawTool, 'eraser'>
@@ -23,22 +31,32 @@ interface DrawnShape {
   points: Array<{ x: number; y: number }>
 }
 
+interface EditorSnapshot {
+  shapes: DrawnShape[]
+  autoBoxes: AutoBoxItem[]
+}
+
 interface ImageAnnotationEditorProps {
   imageUrl: string
+  cleanBgUrl?: string
+  initialAutoBoxes?: AutoBoxItem[]
+  yearLabel: string
   title: string
   statsBadge?: string
   hasPrev: boolean
   hasNext: boolean
   onPrev: () => void
   onNext: () => void
-  onApply: (mergedDataUrl: string, addedShapesCount: number) => void
+  onApply: (mergedDataUrl: string, finalTotalCount: number, remainingAutoBoxes: AutoBoxItem[]) => void
   onClose: () => void
 }
 
 export default function ImageAnnotationEditor({
   imageUrl,
+  cleanBgUrl,
+  initialAutoBoxes,
+  yearLabel,
   title,
-  statsBadge,
   hasPrev,
   hasNext,
   onPrev,
@@ -49,22 +67,26 @@ export default function ImageAnnotationEditor({
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const bgImgRef = useRef<HTMLImageElement | null>(null)
 
-  const [imgSize, setImgSize] = useState<{ w: number; h: number }>({ w: 900, h: 600 })
+  const [imgSize, setImgSize] = useState<{ w: number; h: number }>({ w: 960, h: 600 })
   const [zoom, setZoom] = useState<number>(150)
-  const [tool, setTool] = useState<DrawTool>('rect')
+  const [tool, setTool] = useState<DrawTool>('eraser')
   const [color, setColor] = useState<string>('#EF4444')
   const [lineWidth, setLineWidth] = useState<number>(3)
 
   const [shapes, setShapes] = useState<DrawnShape[]>([])
-  const [redoStack, setRedoStack] = useState<DrawnShape[][]>([])
-  const [undoStack, setUndoStack] = useState<DrawnShape[][]>([])
+  const [autoBoxes, setAutoBoxes] = useState<AutoBoxItem[]>(initialAutoBoxes || [])
+  const [undoStack, setUndoStack] = useState<EditorSnapshot[]>([])
+  const [redoStack, setRedoStack] = useState<EditorSnapshot[]>([])
   const [draftShape, setDraftShape] = useState<DrawnShape | null>(null)
   const [polyPoints, setPolyPoints] = useState<Array<{ x: number; y: number }>>([])
   const isDrawingRef = useRef(false)
 
-  // Reset drawings when switching year/image
+  const usingCleanBg = Boolean(cleanBgUrl)
+  const activeBgSrc = cleanBgUrl || imageUrl
+
   useEffect(() => {
     setShapes([])
+    setAutoBoxes(initialAutoBoxes || [])
     setUndoStack([])
     setRedoStack([])
     setDraftShape(null)
@@ -74,10 +96,10 @@ export default function ImageAnnotationEditor({
     img.crossOrigin = 'anonymous'
     img.onload = () => {
       bgImgRef.current = img
-      setImgSize({ w: img.naturalWidth || 900, h: img.naturalHeight || 600 })
+      setImgSize({ w: img.naturalWidth || 960, h: img.naturalHeight || 600 })
     }
-    img.src = imageUrl
-  }, [imageUrl])
+    img.src = activeBgSrc
+  }, [activeBgSrc, initialAutoBoxes])
 
   const drawShapeOnCtx = (ctx: CanvasRenderingContext2D, sh: DrawnShape) => {
     if (sh.points.length === 0) return
@@ -136,16 +158,32 @@ export default function ImageAnnotationEditor({
     ctx.restore()
   }
 
-  // Redraw canvas whenever background, shapes, draft or polygon vertices change
-  useEffect(() => {
-    const canvas = canvasRef.current
-    const bg = bgImgRef.current
-    if (!canvas || !bg) return
-    const ctx = canvas.getContext('2d')
-    if (!ctx) return
+  const totalCount = autoBoxes.length + shapes.length
 
-    ctx.clearRect(0, 0, canvas.width, canvas.height)
-    ctx.drawImage(bg, 0, 0, canvas.width, canvas.height)
+  const renderAll = (ctx: CanvasRenderingContext2D, includeTopBanner: boolean) => {
+    const bg = bgImgRef.current
+    if (!bg) return
+    ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height)
+    ctx.drawImage(bg, 0, 0, ctx.canvas.width, ctx.canvas.height)
+
+    // Render erasable automatic bounding boxes
+    if (usingCleanBg) {
+      ctx.save()
+      ctx.lineWidth = 1.8
+      ctx.font = 'bold 10px Arial, sans-serif'
+      for (const b of autoBoxes) {
+        ctx.strokeStyle = 'rgba(34, 211, 238, 0.85)'
+        ctx.strokeRect(b.x + 1, b.y + 1, Math.max(2, b.w - 2), Math.max(2, b.h - 2))
+        ctx.strokeStyle = '#EF4444'
+        ctx.strokeRect(b.x, b.y, b.w, b.h)
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.7)'
+        ctx.fillRect(b.x, Math.max(30, b.y - 11), 24, 11)
+        ctx.fillStyle = '#FACC15'
+        ctx.fillText(b.confidence.toFixed(2), b.x + 2, Math.max(39, b.y - 2))
+      }
+      ctx.restore()
+    }
+
     shapes.forEach((sh) => drawShapeOnCtx(ctx, sh))
     if (draftShape) drawShapeOnCtx(ctx, draftShape)
 
@@ -167,52 +205,96 @@ export default function ImageAnnotationEditor({
       })
       ctx.restore()
     }
-  }, [imgSize, shapes, draftShape, polyPoints, color, lineWidth])
+
+    if (includeTopBanner && usingCleanBg) {
+      ctx.save()
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.84)'
+      ctx.fillRect(0, 0, ctx.canvas.width, 30)
+      ctx.fillStyle = '#FFFFFF'
+      ctx.font = 'bold 13px Arial, sans-serif'
+      ctx.textAlign = 'left'
+      ctx.fillText(`Ano ${yearLabel} — Revisado (${autoBoxes.length} auto + ${shapes.length} manuais)`, 10, 20)
+      ctx.textAlign = 'right'
+      ctx.fillStyle = '#FACC15'
+      ctx.fillText(`Total: ${totalCount}`, ctx.canvas.width - 10, 20)
+      ctx.restore()
+    }
+  }
+
+  useEffect(() => {
+    const canvas = canvasRef.current
+    if (!canvas || !bgImgRef.current) return
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+    renderAll(ctx, false)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [imgSize, shapes, autoBoxes, draftShape, polyPoints, color, lineWidth])
 
   const getCanvasPos = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current!
     const rect = canvas.getBoundingClientRect()
-    const scaleX = canvas.width / rect.width
-    const scaleY = canvas.height / rect.height
     return {
-      x: (e.clientX - rect.left) * scaleX,
-      y: (e.clientY - rect.top) * scaleY,
+      x: ((e.clientX - rect.left) * canvas.width) / rect.width,
+      y: ((e.clientY - rect.top) * canvas.height) / rect.height,
     }
   }
 
-  const pushShapes = (next: DrawnShape[]) => {
-    setUndoStack((u) => [...u, shapes])
+  const commitState = (nextShapes: DrawnShape[], nextAutoBoxes: AutoBoxItem[]) => {
+    setUndoStack((u) => [...u, { shapes, autoBoxes }])
     setRedoStack([])
-    setShapes(next)
+    setShapes(nextShapes)
+    setAutoBoxes(nextAutoBoxes)
   }
 
-  const eraseNear = (pt: { x: number; y: number }) => {
-    const hitRadius = 18
-    const idx = shapes.findIndex((sh) =>
-      sh.points.some((p) => Math.hypot(p.x - pt.x, p.y - pt.y) <= hitRadius) ||
-      (sh.tool === 'rect' &&
-        sh.points.length >= 2 &&
-        pt.x >= Math.min(sh.points[0].x, sh.points[1].x) - 6 &&
-        pt.x <= Math.max(sh.points[0].x, sh.points[1].x) + 6 &&
-        pt.y >= Math.min(sh.points[0].y, sh.points[1].y) - 6 &&
-        pt.y <= Math.max(sh.points[0].y, sh.points[1].y) + 6)
+  const eraseAt = (pt: { x: number; y: number }) => {
+    // 1. First check manual shapes
+    const sIdx = shapes.findIndex(
+      (sh) =>
+        sh.points.some((p) => Math.hypot(p.x - pt.x, p.y - pt.y) <= 18) ||
+        (sh.tool === 'rect' &&
+          sh.points.length >= 2 &&
+          pt.x >= Math.min(sh.points[0].x, sh.points[1].x) - 6 &&
+          pt.x <= Math.max(sh.points[0].x, sh.points[1].x) + 6 &&
+          pt.y >= Math.min(sh.points[0].y, sh.points[1].y) - 6 &&
+          pt.y <= Math.max(sh.points[0].y, sh.points[1].y) + 6)
     )
-    if (idx !== -1) {
-      pushShapes(shapes.filter((_, i) => i !== idx))
+    if (sIdx !== -1) {
+      commitState(
+        shapes.filter((_, i) => i !== sIdx),
+        autoBoxes
+      )
+      return
+    }
+
+    // 2. Check automatic bounding boxes (allows deleting false positives like soil clearings!)
+    if (usingCleanBg) {
+      const bIdx = autoBoxes.findIndex(
+        (b) =>
+          pt.x >= b.x - 6 &&
+          pt.x <= b.x + b.w + 6 &&
+          pt.y >= b.y - 12 &&
+          pt.y <= b.y + b.h + 6
+      )
+      if (bIdx !== -1) {
+        commitState(
+          shapes,
+          autoBoxes.filter((_, i) => i !== bIdx)
+        )
+      }
     }
   }
 
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const pt = getCanvasPos(e)
     if (tool === 'eraser') {
-      eraseNear(pt)
+      eraseAt(pt)
       return
     }
     if (tool === 'point') {
-      pushShapes([
-        ...shapes,
-        { id: String(Date.now()), tool: 'point', color, lineWidth, points: [pt] },
-      ])
+      commitState(
+        [...shapes, { id: String(Date.now()), tool: 'point', color, lineWidth, points: [pt] }],
+        autoBoxes
+      )
       return
     }
     if (tool === 'polygon') {
@@ -220,13 +302,7 @@ export default function ImageAnnotationEditor({
       return
     }
     isDrawingRef.current = true
-    setDraftShape({
-      id: String(Date.now()),
-      tool,
-      color,
-      lineWidth,
-      points: [pt, pt],
-    })
+    setDraftShape({ id: String(Date.now()), tool, color, lineWidth, points: [pt, pt] })
   }
 
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -242,7 +318,7 @@ export default function ImageAnnotationEditor({
   const handleMouseUp = () => {
     if (!isDrawingRef.current || !draftShape) return
     isDrawingRef.current = false
-    pushShapes([...shapes, draftShape])
+    commitState([...shapes, draftShape], autoBoxes)
     setDraftShape(null)
   }
 
@@ -251,44 +327,48 @@ export default function ImageAnnotationEditor({
       setPolyPoints([])
       return
     }
-    pushShapes([
-      ...shapes,
-      { id: String(Date.now()), tool: 'polygon', color, lineWidth, points: polyPoints },
-    ])
+    commitState(
+      [...shapes, { id: String(Date.now()), tool: 'polygon', color, lineWidth, points: polyPoints }],
+      autoBoxes
+    )
     setPolyPoints([])
   }
 
   const handleUndo = () => {
     if (undoStack.length === 0) return
     const prev = undoStack[undoStack.length - 1]
-    setRedoStack((r) => [...r, shapes])
+    setRedoStack((r) => [...r, { shapes, autoBoxes }])
     setUndoStack((u) => u.slice(0, -1))
-    setShapes(prev)
+    setShapes(prev.shapes)
+    setAutoBoxes(prev.autoBoxes)
   }
 
   const handleRedo = () => {
     if (redoStack.length === 0) return
     const next = redoStack[redoStack.length - 1]
-    setUndoStack((u) => [...u, shapes])
+    setUndoStack((u) => [...u, { shapes, autoBoxes }])
     setRedoStack((r) => r.slice(0, -1))
-    setShapes(next)
+    setShapes(next.shapes)
+    setAutoBoxes(next.autoBoxes)
   }
 
   const handleApplyToReport = () => {
     const canvas = canvasRef.current
     if (!canvas) return
+    const ctx = canvas.getContext('2d')
+    if (ctx) renderAll(ctx, true)
     const mergedUrl = canvas.toDataURL('image/jpeg', 0.92)
-    onApply(mergedUrl, shapes.length)
+    onApply(mergedUrl, totalCount, autoBoxes)
   }
 
   const toolButtons: Array<{ key: DrawTool; label: string; icon: React.ReactNode }> = [
-    { key: 'point', label: 'Ponto', icon: <MapPin className="w-3.5 h-3.5" /> },
-    { key: 'line', label: 'Linha', icon: <Minus className="w-3.5 h-3.5" /> },
+    { key: 'eraser', label: 'Apagar BBox/Traço', icon: <Eraser className="w-3.5 h-3.5" /> },
     { key: 'rect', label: 'Retângulo', icon: <Square className="w-3.5 h-3.5" /> },
-    { key: 'circle', label: 'Círculo', icon: <Circle className="w-3.5 h-3.5" /> },
+    { key: 'point', label: 'Ponto', icon: <MapPin className="w-3.5 h-3.5" /> },
     { key: 'polygon', label: 'Polígono', icon: <Pentagon className="w-3.5 h-3.5" /> },
+    { key: 'circle', label: 'Círculo', icon: <Circle className="w-3.5 h-3.5" /> },
+    { key: 'line', label: 'Linha', icon: <Minus className="w-3.5 h-3.5" /> },
     { key: 'freehand', label: 'Mão Livre', icon: <Pencil className="w-3.5 h-3.5" /> },
-    { key: 'eraser', label: 'Borracha', icon: <Eraser className="w-3.5 h-3.5" /> },
   ]
 
   return (
@@ -300,13 +380,12 @@ export default function ImageAnnotationEditor({
         onClick={(e) => e.stopPropagation()}
         className="bg-white rounded-xl max-w-6xl w-full h-[92vh] flex flex-col overflow-hidden shadow-2xl border border-slate-300"
       >
-        {/* TOP HEADER */}
         <div className="bg-[#0F3D5E] text-white px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
           <div className="font-bold flex items-center gap-2">
             <span>{title}</span>
-            {statsBadge && (
-              <span className="bg-white/15 px-2 py-0.5 rounded text-amber-300">{statsBadge}</span>
-            )}
+            <span className="bg-white/15 px-2 py-0.5 rounded text-amber-300">
+              Total: {totalCount} ({autoBoxes.length} auto + {shapes.length} manuais)
+            </span>
           </div>
           <div className="flex items-center gap-1.5 flex-wrap">
             {[100, 150, 200, 300].map((z) => (
@@ -343,7 +422,6 @@ export default function ImageAnnotationEditor({
           </div>
         </div>
 
-        {/* DRAWING TOOLBAR */}
         <div className="bg-slate-100 border-b border-slate-200 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
           <div className="flex flex-wrap items-center gap-1">
             {toolButtons.map((tb) => (
@@ -355,7 +433,9 @@ export default function ImageAnnotationEditor({
                 }}
                 className={`inline-flex items-center gap-1 px-2 py-1 rounded border text-[11px] font-semibold transition ${
                   tool === tb.key
-                    ? 'bg-[#0079C1] text-white border-[#0079C1]'
+                    ? tb.key === 'eraser'
+                      ? 'bg-rose-600 text-white border-rose-600'
+                      : 'bg-[#0079C1] text-white border-[#0079C1]'
                     : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
                 }`}
               >
@@ -375,7 +455,6 @@ export default function ImageAnnotationEditor({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {/* Color swatches */}
             <div className="flex items-center gap-1">
               {['#EF4444', '#FACC15', '#22D3EE', '#22C55E', '#FFFFFF'].map((c) => (
                 <button
@@ -385,7 +464,6 @@ export default function ImageAnnotationEditor({
                   className={`w-5 h-5 rounded-full border-2 ${
                     color === c ? 'border-[#0F3D5E] scale-110' : 'border-slate-400'
                   }`}
-                  title={`Cor ${c}`}
                 />
               ))}
             </div>
@@ -394,7 +472,6 @@ export default function ImageAnnotationEditor({
               value={lineWidth}
               onChange={(e) => setLineWidth(Number(e.target.value))}
               className="text-[11px] border border-slate-300 rounded px-1.5 py-1 bg-white"
-              title="Espessura do traço"
             >
               <option value={2}>Fina (2px)</option>
               <option value={3}>Média (3px)</option>
@@ -405,7 +482,6 @@ export default function ImageAnnotationEditor({
               disabled={undoStack.length === 0}
               onClick={handleUndo}
               className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white border border-slate-300 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40"
-              title="Desfazer"
             >
               <Undo2 className="w-3.5 h-3.5" /> Desfazer
             </button>
@@ -413,7 +489,6 @@ export default function ImageAnnotationEditor({
               disabled={redoStack.length === 0}
               onClick={handleRedo}
               className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white border border-slate-300 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40"
-              title="Refazer"
             >
               <Redo2 className="w-3.5 h-3.5" /> Refazer
             </button>
@@ -422,13 +497,11 @@ export default function ImageAnnotationEditor({
               onClick={handleApplyToReport}
               className="inline-flex items-center gap-1 px-3 py-1 rounded bg-[#00897B] text-white text-xs font-bold hover:bg-[#007568] shadow-sm"
             >
-              <Check className="w-3.5 h-3.5" /> Aplicar no Relatório
-              {shapes.length > 0 ? ` (+${shapes.length})` : ''}
+              <Check className="w-3.5 h-3.5" /> Aplicar no Relatório (Total: {totalCount})
             </button>
           </div>
         </div>
 
-        {/* INTERACTIVE ZOOMABLE CANVAS */}
         <div className="flex-1 overflow-auto bg-slate-950 p-4 flex items-start justify-start">
           <canvas
             ref={canvasRef}
