@@ -8,12 +8,15 @@ import {
   Pencil,
   Pentagon,
   Redo2,
+  Loader2,
+  Sparkles,
   Square,
   Type,
   Undo2,
   X,
 } from 'lucide-react'
 import type { ManualAnnotationShape } from '@/types/ugm'
+import { segmentAtPointWithSam } from '@/lib/sam-detector'
 
 export type DrawTool =
   | 'point'
@@ -23,6 +26,7 @@ export type DrawTool =
   | 'polygon'
   | 'freehand'
   | 'text'
+  | 'sam'
   | 'eraser'
 
 export type AnnotationCategoryKey =
@@ -447,6 +451,8 @@ export default function ImageAnnotationEditor({
   const [customLabel, setCustomLabel] = useState<string>('')
   const [showShapeLabel, setShowShapeLabel] = useState<boolean>(false)
   const [footerNote, setFooterNote] = useState<string>(initialFooterNote || '')
+  const [samBusy, setSamBusy] = useState<boolean>(false)
+  const [samStatus, setSamStatus] = useState<string>('')
 
   const [shapes, setShapes] = useState<ManualAnnotationShape[]>(initialShapes || [])
   const [autoBoxes, setAutoBoxes] = useState<AutoBoxItem[]>(initialAutoBoxes || [])
@@ -494,7 +500,7 @@ export default function ImageAnnotationEditor({
     }
   }
 
-  const resolveActiveLabelText = (forTool: Exclude<DrawTool, 'eraser'>): string | undefined => {
+  const resolveActiveLabelText = (forTool: ManualAnnotationShape['tool']): string | undefined => {
     const trimmed = customLabel.trim()
     if (forTool === 'text') {
       return trimmed || activePreset.label
@@ -627,6 +633,42 @@ export default function ImageAnnotationEditor({
     const pt = getCanvasPos(e)
     if (tool === 'eraser') {
       eraseAt(pt)
+      return
+    }
+    if (tool === 'sam') {
+      if (samBusy) return
+      setSamBusy(true)
+      setSamStatus('Preparando SlimSAM...')
+      void segmentAtPointWithSam(activeBgSrc, pt.x, pt.y, imgSize.w, imgSize.h, setSamStatus)
+        .then((res) => {
+          if (res && res.polygon.length >= 3) {
+            commitState(
+              [
+                ...shapes,
+                {
+                  id: `sh_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                  tool: 'polygon',
+                  color,
+                  lineWidth,
+                  points: res.polygon,
+                  category,
+                  countsAsBuilding: activePreset.countsAsBuilding,
+                  labelText: resolveActiveLabelText('polygon'),
+                },
+              ],
+              autoBoxes
+            )
+            setSamStatus(`Segmentado (IoU ${res.score.toFixed(2)})`)
+          } else {
+            setSamStatus('Nenhum objeto distinto neste ponto.')
+          }
+        })
+        .catch((err) => {
+          setSamStatus(`Erro SlimSAM: ${err instanceof Error ? err.message : String(err)}`)
+        })
+        .finally(() => {
+          setSamBusy(false)
+        })
       return
     }
     if (tool === 'text') {
@@ -784,6 +826,7 @@ export default function ImageAnnotationEditor({
 
   const toolButtons: Array<{ key: DrawTool; label: string; icon: React.ReactNode }> = [
     { key: 'eraser', label: 'Apagar Segmento/Traço', icon: <Eraser className="w-3.5 h-3.5" /> },
+    { key: 'sam', label: 'Varinha SAM (IA)', icon: samBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" /> },
     { key: 'text', label: 'Texto / Rótulo', icon: <Type className="w-3.5 h-3.5" /> },
     { key: 'rect', label: 'Retângulo', icon: <Square className="w-3.5 h-3.5" /> },
     { key: 'point', label: 'Ponto', icon: <MapPin className="w-3.5 h-3.5" /> },
@@ -862,6 +905,8 @@ export default function ImageAnnotationEditor({
                   tool === tb.key
                     ? tb.key === 'eraser'
                       ? 'bg-rose-600 text-white border-rose-600'
+                      : tb.key === 'sam'
+                      ? 'bg-indigo-600 text-white border-indigo-600'
                       : 'bg-[#0079C1] text-white border-[#0079C1]'
                     : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
                 }`}
@@ -1014,7 +1059,9 @@ export default function ImageAnnotationEditor({
             />
           </div>
           <span className="text-[10px] text-slate-500">
-            {tool === 'eraser'
+            {tool === 'sam'
+              ? samStatus || 'Clique 1x em cima de qualquer galpão, casa, desmatamento ou entulho para o SlimSAM recortar o polígono.'
+              : tool === 'eraser'
               ? 'Clique sobre qualquer segmento automático, forma ou rótulo para apagar.'
               : tool === 'text'
               ? 'Clique na imagem para inserir o rótulo de texto.'
