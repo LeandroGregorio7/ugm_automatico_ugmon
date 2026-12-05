@@ -2128,12 +2128,12 @@ export default function App() {
                                   </button>
                                 </div>
                               </div>
-                              <div className="border border-slate-300 bg-slate-100 h-56 flex items-center justify-center overflow-hidden mb-2">
+                              <div className="border border-slate-300 bg-slate-100 aspect-[1120/690] w-full flex items-center justify-center overflow-hidden mb-2">
                                 {activeItem.situationMapDataUrl ? (
                                   <img
                                     src={activeItem.situationMapDataUrl}
                                     alt="Mapa 1 Situação"
-                                    className="w-full h-full object-cover"
+                                    className="w-full h-full object-contain"
                                   />
                                 ) : (
                                   <span className="text-[10px] text-slate-500 p-4 text-center">
@@ -2222,12 +2222,12 @@ export default function App() {
                               MAPA {idx + 2} - {grpTitle}: {inf.findingText}
                             </div>
                             <div className="p-2">
-                              <div className="h-52 bg-slate-100 border border-slate-300 flex items-center justify-center overflow-hidden">
+                              <div className="aspect-[1080/660] w-full bg-slate-100 border border-slate-300 flex items-center justify-center overflow-hidden">
                                 {inf.mapImageDataUrl ? (
                                   <img
                                     src={inf.mapImageDataUrl}
                                     alt={inf.layerName}
-                                    className="w-full h-full object-cover"
+                                    className="w-full h-full object-contain"
                                   />
                                 ) : (
                                   <span className="text-[10px] text-slate-500">
