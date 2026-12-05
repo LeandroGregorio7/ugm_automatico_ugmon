@@ -50,7 +50,7 @@ import {
   detectBuildingsInImage,
   renderAnnotatedDetectionImage,
   renderCleanBackgroundImage,
-  renderCroppedPolygonImage,
+  renderCroppedPolygonBundle,
   type BorderMaskColor,
   type EnabledRoofColors,
   type ConfidenceProfileAnalysis,
@@ -592,6 +592,7 @@ export default function App() {
             w: b.w,
             h: b.h,
             confidence: b.confidence,
+            polygon: b.polygon,
           })),
           detectedCount: entry.buildings.length,
         })
@@ -1658,7 +1659,7 @@ export default function App() {
                                           const row = polySummary.rows.find(
                                             (r) => String(r.year) === String(yrEntry.img.year)
                                           )
-                                          const croppedUrl = await renderCroppedPolygonImage(
+                                          const croppedBundle = await renderCroppedPolygonBundle(
                                             yrEntry.img.dataUrl,
                                             yrEntry.img.year,
                                             targetPoly,
@@ -1669,8 +1670,10 @@ export default function App() {
                                           )
                                           croppedImgs.push({
                                             year: yrEntry.img.year,
-                                            dataUrl: croppedUrl,
-                                            annotatedDataUrl: croppedUrl,
+                                            dataUrl: croppedBundle.annotatedDataUrl,
+                                            annotatedDataUrl: croppedBundle.annotatedDataUrl,
+                                            cleanBgDataUrl: croppedBundle.cleanBgDataUrl,
+                                            autoBoxes: croppedBundle.autoBoxes,
                                             detectedCount: bInPoly.length,
                                             label: `UGM_${qItem.ugmNumber}_${yrEntry.img.year}`,
                                           })
@@ -2759,7 +2762,7 @@ export default function App() {
             cleanBgUrl={curImg.cleanBgDataUrl}
             initialAutoBoxes={curImg.autoBoxes}
             yearLabel={curImg.year}
-            title={`Inspeção, Borracha de BBox e Desenho — Ano ${curImg.year}`}
+            title={`Inspeção, Borracha de Segmentos e Desenho — Ano ${curImg.year}`}
             statsBadge={
               curRow
                 ? `Total: ${curRow.total} | +${curRow.added} Novas | -${curRow.removed} Removidas`
