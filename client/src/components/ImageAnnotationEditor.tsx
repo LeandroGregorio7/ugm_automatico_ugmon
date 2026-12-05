@@ -9,11 +9,106 @@ import {
   Pentagon,
   Redo2,
   Square,
+  Type,
   Undo2,
   X,
 } from 'lucide-react'
 
-export type DrawTool = 'point' | 'line' | 'rect' | 'circle' | 'polygon' | 'freehand' | 'eraser'
+export type DrawTool =
+  | 'point'
+  | 'line'
+  | 'rect'
+  | 'circle'
+  | 'polygon'
+  | 'freehand'
+  | 'text'
+  | 'eraser'
+
+export type AnnotationCategoryKey =
+  | 'edificacao'
+  | 'desmatamento'
+  | 'limpeza'
+  | 'cercamento'
+  | 'entulho'
+  | 'esgoto'
+  | 'aterro'
+  | 'observacao'
+
+interface CategoryPreset {
+  key: AnnotationCategoryKey
+  label: string
+  shortLabel: string
+  color: string
+  countsAsBuilding: boolean
+  defaultShowLabel: boolean
+}
+
+const CATEGORY_PRESETS: CategoryPreset[] = [
+  {
+    key: 'edificacao',
+    label: 'Edificação',
+    shortLabel: 'Edificação (+1)',
+    color: '#EF4444',
+    countsAsBuilding: true,
+    defaultShowLabel: false,
+  },
+  {
+    key: 'desmatamento',
+    label: 'Desmatamento',
+    shortLabel: 'Desmatamento',
+    color: '#F97316',
+    countsAsBuilding: false,
+    defaultShowLabel: true,
+  },
+  {
+    key: 'limpeza',
+    label: 'Limpeza de Área',
+    shortLabel: 'Limpeza',
+    color: '#FACC15',
+    countsAsBuilding: false,
+    defaultShowLabel: true,
+  },
+  {
+    key: 'cercamento',
+    label: 'Cercamento',
+    shortLabel: 'Cercamento',
+    color: '#A855F7',
+    countsAsBuilding: false,
+    defaultShowLabel: true,
+  },
+  {
+    key: 'entulho',
+    label: 'Despejo de Entulho',
+    shortLabel: 'Entulho',
+    color: '#EC4899',
+    countsAsBuilding: false,
+    defaultShowLabel: true,
+  },
+  {
+    key: 'esgoto',
+    label: 'Esgoto',
+    shortLabel: 'Esgoto',
+    color: '#22D3EE',
+    countsAsBuilding: false,
+    defaultShowLabel: true,
+  },
+  {
+    key: 'aterro',
+    label: 'Aterro / Terraplanagem',
+    shortLabel: 'Aterro',
+    color: '#84CC16',
+    countsAsBuilding: false,
+    defaultShowLabel: true,
+  },
+  {
+    key: 'observacao',
+    label: 'Observação',
+    shortLabel: 'Observação',
+    color: '#FFFFFF',
+    countsAsBuilding: false,
+    defaultShowLabel: true,
+  },
+]
 
 export interface AutoBoxItem {
   x: number
@@ -30,6 +125,9 @@ interface DrawnShape {
   color: string
   lineWidth: number
   points: Array<{ x: number; y: number }>
+  category: AnnotationCategoryKey
+  countsAsBuilding: boolean
+  labelText?: string
 }
 
 interface EditorSnapshot {
@@ -67,12 +165,17 @@ export default function ImageAnnotationEditor({
 }: ImageAnnotationEditorProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const bgImgRef = useRef<HTMLImageElement | null>(null)
+  const labelInputRef = useRef<HTMLInputElement | null>(null)
 
   const [imgSize, setImgSize] = useState<{ w: number; h: number }>({ w: 960, h: 600 })
   const [zoom, setZoom] = useState<number>(150)
   const [tool, setTool] = useState<DrawTool>('eraser')
+  const [category, setCategory] = useState<AnnotationCategoryKey>('edificacao')
   const [color, setColor] = useState<string>('#EF4444')
   const [lineWidth, setLineWidth] = useState<number>(3)
+  const [customLabel, setCustomLabel] = useState<string>('')
+  const [showShapeLabel, setShowShapeLabel] = useState<boolean>(false)
+  const [footerNote, setFooterNote] = useState<string>('')
 
   const [shapes, setShapes] = useState<DrawnShape[]>([])
   const [autoBoxes, setAutoBoxes] = useState<AutoBoxItem[]>(initialAutoBoxes || [])
@@ -84,6 +187,8 @@ export default function ImageAnnotationEditor({
 
   const usingCleanBg = Boolean(cleanBgUrl)
   const activeBgSrc = cleanBgUrl || imageUrl
+  const activePreset =
+    CATEGORY_PRESETS.find((p) => p.key === category) || CATEGORY_PRESETS[0]
 
   useEffect(() => {
     setShapes([])
@@ -92,6 +197,7 @@ export default function ImageAnnotationEditor({
     setRedoStack([])
     setDraftShape(null)
     setPolyPoints([])
+    setFooterNote('')
 
     const img = new Image()
     img.crossOrigin = 'anonymous'
@@ -102,6 +208,70 @@ export default function ImageAnnotationEditor({
     img.src = activeBgSrc
   }, [activeBgSrc, initialAutoBoxes])
 
+  const handleSelectCategory = (preset: CategoryPreset) => {
+    setCategory(preset.key)
+    setColor(preset.color)
+    setShowShapeLabel(preset.defaultShowLabel)
+    if (tool === 'eraser') {
+      setTool(preset.key === 'observacao' ? 'text' : 'polygon')
+    }
+  }
+
+  const resolveActiveLabelText = (forTool: Exclude<DrawTool, 'eraser'>): string | undefined => {
+    const trimmed = customLabel.trim()
+    if (forTool === 'text') {
+      return trimmed || activePreset.label
+    }
+    if (!showShapeLabel && !trimmed) return undefined
+    return trimmed || activePreset.label
+  }
+
+  const drawLabelPill = (
+    ctx: CanvasRenderingContext2D,
+    text: string,
+    x: number,
+    y: number,
+    accentColor: string,
+    fontPx: number
+  ) => {
+    if (!text) return
+    ctx.save()
+    ctx.font = `bold ${fontPx}px Arial, sans-serif`
+    const padX = 7
+    const padY = 4
+    const tw = Math.ceil(ctx.measureText(text).width)
+    const boxW = tw + padX * 2
+    const boxH = fontPx + padY * 2
+    const bx = Math.max(4, Math.min(ctx.canvas.width - boxW - 4, x))
+    const by = Math.max(32, Math.min(ctx.canvas.height - boxH - 4, y - boxH))
+
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.86)'
+    ctx.fillRect(bx, by, boxW, boxH)
+    ctx.strokeStyle = accentColor
+    ctx.lineWidth = 1.6
+    ctx.strokeRect(bx, by, boxW, boxH)
+
+    ctx.fillStyle = accentColor === '#FFFFFF' ? '#FFFFFF' : '#F8FAFC'
+    ctx.textAlign = 'left'
+    ctx.textBaseline = 'top'
+    ctx.fillText(text, bx + padX, by + padY)
+    ctx.restore()
+  }
+
+  const getShapeAnchor = (sh: DrawnShape): { x: number; y: number } => {
+    if (sh.points.length === 0) return { x: 10, y: 40 }
+    if (sh.tool === 'text' || sh.tool === 'point') return sh.points[0]
+    let minY = sh.points[0].y
+    let bestX = sh.points[0].x
+    for (const p of sh.points) {
+      if (p.y < minY) {
+        minY = p.y
+        bestX = p.x
+      }
+    }
+    return { x: bestX, y: minY - 4 }
+  }
+
   const drawShapeOnCtx = (ctx: CanvasRenderingContext2D, sh: DrawnShape) => {
     if (sh.points.length === 0) return
     ctx.save()
@@ -110,6 +280,15 @@ export default function ImageAnnotationEditor({
     ctx.lineWidth = sh.lineWidth
     ctx.lineCap = 'round'
     ctx.lineJoin = 'round'
+
+    const fontPx = sh.lineWidth <= 2 ? 12 : sh.lineWidth <= 3 ? 14 : 18
+
+    if (sh.tool === 'text') {
+      const p = sh.points[0]
+      drawLabelPill(ctx, sh.labelText || 'Observação', p.x, p.y, sh.color, fontPx)
+      ctx.restore()
+      return
+    }
 
     if (sh.tool === 'point') {
       const p = sh.points[0]
@@ -131,7 +310,7 @@ export default function ImageAnnotationEditor({
       const y = Math.min(p1.y, p2.y)
       const w = Math.abs(p2.x - p1.x)
       const h = Math.abs(p2.y - p1.y)
-      ctx.fillStyle = `${sh.color}26`
+      ctx.fillStyle = `${sh.color}28`
       ctx.fillRect(x, y, w, h)
       ctx.strokeRect(x, y, w, h)
     } else if (sh.tool === 'circle' && sh.points.length >= 2) {
@@ -139,7 +318,7 @@ export default function ImageAnnotationEditor({
       const r = Math.hypot(p2.x - p1.x, p2.y - p1.y)
       ctx.beginPath()
       ctx.arc(p1.x, p1.y, r, 0, Math.PI * 2)
-      ctx.fillStyle = `${sh.color}26`
+      ctx.fillStyle = `${sh.color}28`
       ctx.fill()
       ctx.stroke()
     } else if (sh.tool === 'freehand' && sh.points.length >= 2) {
@@ -152,14 +331,21 @@ export default function ImageAnnotationEditor({
       ctx.moveTo(sh.points[0].x, sh.points[0].y)
       for (let i = 1; i < sh.points.length; i++) ctx.lineTo(sh.points[i].x, sh.points[i].y)
       ctx.closePath()
-      ctx.fillStyle = `${sh.color}26`
+      ctx.fillStyle = `${sh.color}28`
       ctx.fill()
       ctx.stroke()
+    }
+
+    if (sh.labelText) {
+      const anchor = getShapeAnchor(sh)
+      drawLabelPill(ctx, sh.labelText, anchor.x, anchor.y, sh.color, Math.max(11, fontPx - 2))
     }
     ctx.restore()
   }
 
-  const totalCount = autoBoxes.length + shapes.length
+  const manualBuildingCount = shapes.filter((sh) => sh.countsAsBuilding).length
+  const occurrenceCount = shapes.filter((sh) => !sh.countsAsBuilding).length
+  const totalCount = autoBoxes.length + manualBuildingCount
 
   const renderAll = (ctx: CanvasRenderingContext2D, includeTopBanner: boolean) => {
     const bg = bgImgRef.current
@@ -234,6 +420,21 @@ export default function ImageAnnotationEditor({
       ctx.restore()
     }
 
+    // Optional footer observation bar on the image
+    const trimmedFooter = footerNote.trim()
+    if (trimmedFooter) {
+      ctx.save()
+      const barH = 28
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.86)'
+      ctx.fillRect(0, ctx.canvas.height - barH, ctx.canvas.width, barH)
+      ctx.fillStyle = '#FDE047'
+      ctx.font = 'bold 12px Arial, sans-serif'
+      ctx.textAlign = 'left'
+      ctx.textBaseline = 'middle'
+      ctx.fillText(`Obs.: ${trimmedFooter}`, 10, ctx.canvas.height - barH / 2)
+      ctx.restore()
+    }
+
     if (includeTopBanner && usingCleanBg) {
       ctx.save()
       ctx.fillStyle = 'rgba(0, 0, 0, 0.84)'
@@ -241,7 +442,12 @@ export default function ImageAnnotationEditor({
       ctx.fillStyle = '#FFFFFF'
       ctx.font = 'bold 13px Arial, sans-serif'
       ctx.textAlign = 'left'
-      ctx.fillText(`Ano ${yearLabel} — Revisado (${autoBoxes.length} auto + ${shapes.length} manuais)`, 10, 20)
+      const occTag = occurrenceCount > 0 ? ` • ${occurrenceCount} anotaç.` : ''
+      ctx.fillText(
+        `Ano ${yearLabel} — Revisado (${autoBoxes.length} auto + ${manualBuildingCount} edif.${occTag})`,
+        10,
+        20
+      )
       ctx.textAlign = 'right'
       ctx.fillStyle = '#FACC15'
       ctx.fillText(`Total: ${totalCount}`, ctx.canvas.width - 10, 20)
@@ -256,7 +462,7 @@ export default function ImageAnnotationEditor({
     if (!ctx) return
     renderAll(ctx, false)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [imgSize, shapes, autoBoxes, draftShape, polyPoints, color, lineWidth])
+  }, [imgSize, shapes, autoBoxes, draftShape, polyPoints, color, lineWidth, footerNote])
 
   const getCanvasPos = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current!
@@ -275,17 +481,60 @@ export default function ImageAnnotationEditor({
   }
 
   const eraseAt = (pt: { x: number; y: number }) => {
-    // 1. First check manual shapes
-    const sIdx = shapes.findIndex(
-      (sh) =>
-        sh.points.some((p) => Math.hypot(p.x - pt.x, p.y - pt.y) <= 18) ||
-        (sh.tool === 'rect' &&
-          sh.points.length >= 2 &&
-          pt.x >= Math.min(sh.points[0].x, sh.points[1].x) - 6 &&
-          pt.x <= Math.max(sh.points[0].x, sh.points[1].x) + 6 &&
-          pt.y >= Math.min(sh.points[0].y, sh.points[1].y) - 6 &&
-          pt.y <= Math.max(sh.points[0].y, sh.points[1].y) + 6)
-    )
+    const isPointInPoly = (p: { x: number; y: number }, poly: Array<{ x: number; y: number }>) => {
+      let inside = false
+      for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+        const xi = poly[i].x,
+          yi = poly[i].y
+        const xj = poly[j].x,
+          yj = poly[j].y
+        const intersect =
+          yi > p.y !== yj > p.y && p.x < ((xj - xi) * (p.y - yi)) / (yj - yi + 1e-9) + xi
+        if (intersect) inside = !inside
+      }
+      return inside
+    }
+    const nearPolyEdge = (
+      p: { x: number; y: number },
+      poly: Array<{ x: number; y: number }>,
+      tol = 10
+    ) => {
+      for (let i = 0; i < poly.length; i++) {
+        const a = poly[i]
+        const b = poly[(i + 1) % poly.length]
+        const dx = b.x - a.x
+        const dy = b.y - a.y
+        const lenSq = dx * dx + dy * dy
+        const t = lenSq > 0 ? Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq)) : 0
+        if (Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy)) <= tol) return true
+      }
+      return false
+    }
+
+    // 1. First check manual shapes (buildings, occurrences, and text labels)
+    const sIdx = shapes.findIndex((sh) => {
+      if (sh.tool === 'text' && sh.points.length >= 1) {
+        const p = sh.points[0]
+        const estW = Math.max(60, (sh.labelText?.length || 10) * 9)
+        return pt.x >= p.x - 10 && pt.x <= p.x + estW + 10 && pt.y >= p.y - 32 && pt.y <= p.y + 10
+      }
+      if (sh.tool === 'polygon' && sh.points.length >= 3) {
+        return isPointInPoly(pt, sh.points) || nearPolyEdge(pt, sh.points, 12)
+      }
+      if (sh.tool === 'rect' && sh.points.length >= 2) {
+        return (
+          pt.x >= Math.min(sh.points[0].x, sh.points[1].x) - 8 &&
+          pt.x <= Math.max(sh.points[0].x, sh.points[1].x) + 8 &&
+          pt.y >= Math.min(sh.points[0].y, sh.points[1].y) - 8 &&
+          pt.y <= Math.max(sh.points[0].y, sh.points[1].y) + 8
+        )
+      }
+      if (sh.tool === 'circle' && sh.points.length >= 2) {
+        const r = Math.hypot(sh.points[1].x - sh.points[0].x, sh.points[1].y - sh.points[0].y)
+        return Math.hypot(pt.x - sh.points[0].x, pt.y - sh.points[0].y) <= r + 10
+      }
+      return sh.points.some((p) => Math.hypot(p.x - pt.x, p.y - pt.y) <= 18)
+    })
     if (sIdx !== -1) {
       commitState(
         shapes.filter((_, i) => i !== sIdx),
@@ -296,29 +545,6 @@ export default function ImageAnnotationEditor({
 
     // 2. Check automatic segmented roof polygons (point-in-polygon + edge proximity)
     if (usingCleanBg) {
-      const isPointInPoly = (p: { x: number; y: number }, poly: Array<{ x: number; y: number }>) => {
-        let inside = false
-        for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
-          const xi = poly[i].x, yi = poly[i].y
-          const xj = poly[j].x, yj = poly[j].y
-          const intersect = yi > p.y !== yj > p.y && p.x < ((xj - xi) * (p.y - yi)) / (yj - yi + 1e-9) + xi
-          if (intersect) inside = !inside
-        }
-        return inside
-      }
-      const nearPolyEdge = (p: { x: number; y: number }, poly: Array<{ x: number; y: number }>, tol = 10) => {
-        for (let i = 0; i < poly.length; i++) {
-          const a = poly[i]
-          const b = poly[(i + 1) % poly.length]
-          const dx = b.x - a.x
-          const dy = b.y - a.y
-          const lenSq = dx * dx + dy * dy
-          const t = lenSq > 0 ? Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq)) : 0
-          if (Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy)) <= tol) return true
-        }
-        return false
-      }
-
       const bIdx = autoBoxes.findIndex((b) => {
         if (b.polygon && b.polygon.length >= 3) {
           return isPointInPoly(pt, b.polygon) || nearPolyEdge(pt, b.polygon, 10)
@@ -340,9 +566,41 @@ export default function ImageAnnotationEditor({
       eraseAt(pt)
       return
     }
+    if (tool === 'text') {
+      const labelText = resolveActiveLabelText('text')
+      commitState(
+        [
+          ...shapes,
+          {
+            id: String(Date.now()),
+            tool: 'text',
+            color,
+            lineWidth,
+            points: [pt],
+            category,
+            countsAsBuilding: false,
+            labelText,
+          },
+        ],
+        autoBoxes
+      )
+      return
+    }
     if (tool === 'point') {
       commitState(
-        [...shapes, { id: String(Date.now()), tool: 'point', color, lineWidth, points: [pt] }],
+        [
+          ...shapes,
+          {
+            id: String(Date.now()),
+            tool: 'point',
+            color,
+            lineWidth,
+            points: [pt],
+            category,
+            countsAsBuilding: activePreset.countsAsBuilding,
+            labelText: resolveActiveLabelText('point'),
+          },
+        ],
         autoBoxes
       )
       return
@@ -352,7 +610,16 @@ export default function ImageAnnotationEditor({
       return
     }
     isDrawingRef.current = true
-    setDraftShape({ id: String(Date.now()), tool, color, lineWidth, points: [pt, pt] })
+    setDraftShape({
+      id: String(Date.now()),
+      tool,
+      color,
+      lineWidth,
+      points: [pt, pt],
+      category,
+      countsAsBuilding: activePreset.countsAsBuilding,
+      labelText: resolveActiveLabelText(tool),
+    })
   }
 
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -378,7 +645,19 @@ export default function ImageAnnotationEditor({
       return
     }
     commitState(
-      [...shapes, { id: String(Date.now()), tool: 'polygon', color, lineWidth, points: polyPoints }],
+      [
+        ...shapes,
+        {
+          id: String(Date.now()),
+          tool: 'polygon',
+          color,
+          lineWidth,
+          points: polyPoints,
+          category,
+          countsAsBuilding: activePreset.countsAsBuilding,
+          labelText: resolveActiveLabelText('polygon'),
+        },
+      ],
       autoBoxes
     )
     setPolyPoints([])
@@ -413,6 +692,7 @@ export default function ImageAnnotationEditor({
 
   const toolButtons: Array<{ key: DrawTool; label: string; icon: React.ReactNode }> = [
     { key: 'eraser', label: 'Apagar Segmento/Traço', icon: <Eraser className="w-3.5 h-3.5" /> },
+    { key: 'text', label: 'Texto / Rótulo', icon: <Type className="w-3.5 h-3.5" /> },
     { key: 'rect', label: 'Retângulo', icon: <Square className="w-3.5 h-3.5" /> },
     { key: 'point', label: 'Ponto', icon: <MapPin className="w-3.5 h-3.5" /> },
     { key: 'polygon', label: 'Polígono', icon: <Pentagon className="w-3.5 h-3.5" /> },
@@ -428,13 +708,14 @@ export default function ImageAnnotationEditor({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="bg-white rounded-xl max-w-6xl w-full h-[92vh] flex flex-col overflow-hidden shadow-2xl border border-slate-300"
+        className="bg-white rounded-xl max-w-6xl w-full h-[94vh] flex flex-col overflow-hidden shadow-2xl border border-slate-300"
       >
         <div className="bg-[#0F3D5E] text-white px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
-          <div className="font-bold flex items-center gap-2">
+          <div className="font-bold flex flex-wrap items-center gap-2">
             <span>{title}</span>
             <span className="bg-white/15 px-2 py-0.5 rounded text-amber-300">
-              Total: {totalCount} ({autoBoxes.length} auto + {shapes.length} manuais)
+              Total Edif.: {totalCount} ({autoBoxes.length} auto + {manualBuildingCount} manuais)
+              {occurrenceCount > 0 ? ` • ${occurrenceCount} ocorrência(s)/rótulo(s)` : ''}
             </span>
           </div>
           <div className="flex items-center gap-1.5 flex-wrap">
@@ -472,7 +753,8 @@ export default function ImageAnnotationEditor({
           </div>
         </div>
 
-        <div className="bg-slate-100 border-b border-slate-200 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+        {/* Row 1: Drawing tools + colors + Undo/Redo + Apply */}
+        <div className="bg-slate-100 border-b border-slate-200 px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
           <div className="flex flex-wrap items-center gap-1">
             {toolButtons.map((tb) => (
               <button
@@ -480,6 +762,9 @@ export default function ImageAnnotationEditor({
                 onClick={() => {
                   setTool(tb.key)
                   setPolyPoints([])
+                  if (tb.key === 'text') {
+                    setTimeout(() => labelInputRef.current?.focus(), 20)
+                  }
                 }}
                 className={`inline-flex items-center gap-1 px-2 py-1 rounded border text-[11px] font-semibold transition ${
                   tool === tb.key
@@ -506,12 +791,12 @@ export default function ImageAnnotationEditor({
 
           <div className="flex flex-wrap items-center gap-2">
             <div className="flex items-center gap-1">
-              {['#EF4444', '#FACC15', '#22D3EE', '#22C55E', '#FFFFFF'].map((c) => (
+              {['#EF4444', '#F97316', '#FACC15', '#A855F7', '#EC4899', '#22D3EE', '#22C55E', '#FFFFFF'].map((c) => (
                 <button
                   key={c}
                   onClick={() => setColor(c)}
                   style={{ backgroundColor: c }}
-                  className={`w-5 h-5 rounded-full border-2 ${
+                  className={`w-4 h-4 rounded-full border-2 ${
                     color === c ? 'border-[#0F3D5E] scale-110' : 'border-slate-400'
                   }`}
                 />
@@ -531,28 +816,76 @@ export default function ImageAnnotationEditor({
             <button
               disabled={undoStack.length === 0}
               onClick={handleUndo}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white border border-slate-300 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 text-[11px]"
             >
               <Undo2 className="w-3.5 h-3.5" /> Desfazer
             </button>
             <button
               disabled={redoStack.length === 0}
               onClick={handleRedo}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white border border-slate-300 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 text-[11px]"
             >
               <Redo2 className="w-3.5 h-3.5" /> Refazer
             </button>
-
             <button
               onClick={handleApplyToReport}
-              className="inline-flex items-center gap-1 px-3 py-1 rounded bg-[#00897B] text-white text-xs font-bold hover:bg-[#007568] shadow-sm"
+              className="inline-flex items-center gap-1 px-3 py-1 rounded bg-[#00897B] hover:bg-[#007568] text-white font-bold text-[11px]"
             >
               <Check className="w-3.5 h-3.5" /> Aplicar no Relatório (Total: {totalCount})
             </button>
           </div>
         </div>
 
-        <div className="flex-1 overflow-auto bg-slate-950 p-4 flex items-start justify-start">
+        {/* Row 2: Class / Occurrence type + Custom Label + Footer Observation */}
+        <div className="bg-slate-50 border-b border-slate-200 px-3 py-1.5 flex flex-wrap items-center gap-2 text-[11px] shrink-0">
+          <span className="font-bold text-slate-600">Tipo do desenho:</span>
+          <div className="flex flex-wrap items-center gap-1">
+            {CATEGORY_PRESETS.map((preset) => (
+              <button
+                key={preset.key}
+                onClick={() => handleSelectCategory(preset)}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-semibold transition ${
+                  category === preset.key
+                    ? 'bg-[#0F3D5E] text-white border-[#0F3D5E]'
+                    : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                }`}
+                title={
+                  preset.countsAsBuilding
+                    ? 'Soma +1 na contagem de edificações'
+                    : 'Anotação de ocorrência (não altera a contagem de edificações)'
+                }
+              >
+                <span
+                  className="w-2.5 h-2.5 rounded-full border border-slate-500/40"
+                  style={{ backgroundColor: preset.color }}
+                />
+                <span>{preset.shortLabel}</span>
+              </button>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 ml-auto">
+            <input
+              ref={labelInputRef}
+              type="text"
+              value={customLabel}
+              onChange={(e) => setCustomLabel(e.target.value)}
+              placeholder={`Texto do rótulo (padrão: ${activePreset.label})...`}
+              className="w-56 border border-slate-300 rounded px-2 py-0.5 bg-white text-[11px] text-slate-800 focus:outline-none focus:border-[#0079C1]"
+            />
+            <label className="inline-flex items-center gap-1 text-[10px] text-slate-700 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={showShapeLabel}
+                onChange={(e) => setShowShapeLabel(e.target.checked)}
+                className="rounded border-slate-300"
+              />
+              <span>Rotular forma</span>
+            </label>
+          </div>
+        </div>
+
+        <div className="flex-1 overflow-auto bg-slate-900 p-3 flex items-start justify-center">
           <canvas
             ref={canvasRef}
             width={imgSize.w}
@@ -560,12 +893,43 @@ export default function ImageAnnotationEditor({
             onMouseDown={handleMouseDown}
             onMouseMove={handleMouseMove}
             onMouseUp={handleMouseUp}
-            onDoubleClick={() => tool === 'polygon' && finishPolygon()}
-            style={{ width: `${zoom}%`, maxWidth: 'none', height: 'auto' }}
-            className={`mx-auto rounded shadow-lg ${
-              tool === 'eraser' ? 'cursor-pointer' : 'cursor-crosshair'
-            }`}
+            onDoubleClick={() => {
+              if (tool === 'polygon') finishPolygon()
+            }}
+            style={{
+              width: `${zoom}%`,
+              maxWidth: 'none',
+              cursor:
+                tool === 'eraser'
+                  ? 'pointer'
+                  : tool === 'text'
+                  ? 'text'
+                  : 'crosshair',
+            }}
+            className="rounded shadow-lg border border-slate-700 bg-black"
           />
+        </div>
+
+        <div className="bg-slate-100 border-t border-slate-200 px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 shrink-0">
+          <div className="flex items-center gap-2 flex-1 min-w-[260px]">
+            <span className="font-bold text-slate-700 shrink-0">Observação na imagem:</span>
+            <input
+              type="text"
+              value={footerNote}
+              onChange={(e) => setFooterNote(e.target.value)}
+              placeholder="Opcional — ex.: Constatado despejo de entulho e cercamento recente na porção oeste..."
+              className="flex-1 border border-slate-300 rounded px-2 py-0.5 bg-white text-[11px] text-slate-800 focus:outline-none focus:border-[#0079C1]"
+            />
+          </div>
+          <span className="text-[10px] text-slate-500">
+            {tool === 'eraser'
+              ? 'Clique sobre qualquer segmento automático, forma ou rótulo para apagar.'
+              : tool === 'text'
+              ? 'Clique na imagem para inserir o rótulo de texto.'
+              : tool === 'polygon'
+              ? 'Clique para adicionar vértices e dê duplo clique (ou Fechar Polígono) para concluir.'
+              : 'Arraste sobre a imagem para vetorizar.'}
+          </span>
         </div>
       </div>
     </div>
