@@ -578,7 +578,10 @@ function summarizeAttributes(
       !skip.some((s) => s.length > 3 && k.toLowerCase().includes(s))
   )
 
-  const titleLow = layerTitle.toLowerCase()
+  const displayTitle = layerTitle
+    .replace(/^(geoportal|terrageo|sisdia|df\s*legal)\s*[-–—:]\s*/i, '')
+    .trim()
+  const titleLow = displayTitle.toLowerCase()
   const isJudicialLayer = titleLow.includes('judicial') || titleLow.includes('judiciais')
   const isPdotLayer = titleLow.includes('pdot') || (titleLow.includes('zoneamento') && !titleLow.includes('apa') && !titleLow.includes('parque'))
 
@@ -597,7 +600,7 @@ function summarizeAttributes(
       const fallback = entries.find(([, v]) => !['urbano', 'rural'].includes(String(v).trim().toLowerCase()))
       if (fallback) parts.push(String(fallback[1]).trim())
     }
-    finding = parts.length > 0 ? `Incide em ${layerTitle} — ${parts.join(' | ')}` : `Incide em ${layerTitle}`
+    finding = parts.length > 0 ? `${displayTitle} — ${parts.join(' | ')}` : displayTitle
   } else if (isPdotLayer) {
     const macroEntry = entries.find(([k]) => k.toLowerCase().includes('macrozona'))
     const zonaEntry = entries.find(([k]) => {
@@ -626,7 +629,7 @@ function summarizeAttributes(
       pdotText = pdotText ? `${pdotText} (${siglaVal})` : siglaVal
     }
     resolvedClassLabel = pdotText
-    finding = pdotText ? `Incide em ${layerTitle}: ${pdotText}` : `Incide em ${layerTitle}`
+    finding = pdotText ? `${displayTitle}: ${pdotText}` : displayTitle
   } else {
     const bestValues: string[] = []
     const usedKeys = new Set<string>()
@@ -657,7 +660,7 @@ function summarizeAttributes(
         : ''
 
     resolvedClassLabel = label
-    finding = label ? `Incide em ${layerTitle}: ${label}` : `Incide em ${layerTitle}`
+    finding = label ? `${displayTitle}: ${label}` : displayTitle
   }
   const cleanAttributes = entries.slice(0, 8).map(([key, v]) => ({ key, value: String(v).trim() }))
   const detail = cleanAttributes.map((a) => `${a.key}: ${a.value}`).join(' | ')
@@ -950,7 +953,7 @@ async function compositeLegendCard(
       ctx.fillRect(x, y, cardW, 28)
       ctx.fillStyle = '#FFFFFF'
       ctx.font = 'bold 12px Arial, sans-serif'
-      ctx.fillText(`LEGENDA — ${inf.layerName}`.slice(0, 42), x + 10, y + 18)
+      ctx.fillText(`LEGENDA — ${inf.layerName.replace(/^(geoportal|terrageo|sisdia|df\s*legal)\s*[-–—:]\s*/i, '').trim()}`.slice(0, 48), x + 10, y + 18)
 
       let ly = y + 40
       for (const it of wrappedItems) {
