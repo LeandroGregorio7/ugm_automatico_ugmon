@@ -38,6 +38,7 @@ import {
 } from '@/lib/arcgis-ugm'
 import {
   computeGeometryMetrics,
+  deduplicateOverlappingPointsAndPolygons,
   extractFeatureAddress,
   createPointBuffer,
   parseUploadedGeoFiles,
@@ -204,11 +205,38 @@ export default function App() {
   const enqueueFeatures = (items: Array<{ feature: SimpleGeoJSONFeature; sourceName: string }>) => {
     if (items.length === 0) return
     setQueue((prev) => {
-      const created = items.map((entry, idx) =>
-        createQueueItem(entry.feature, entry.sourceName, prev.length + idx)
+      const combinedInputs = [
+        ...prev.map((q) => ({ feature: q.feature, sourceName: q.sourceName, existing: q })),
+        ...items.map((it) => ({ feature: it.feature, sourceName: it.sourceName, existing: undefined as UgmQueueItem | undefined })),
+      ]
+      const deduped = deduplicateOverlappingPointsAndPolygons(
+        combinedInputs.map(({ feature, sourceName }) => ({ feature, sourceName }))
       )
-      setActiveId(created[created.length - 1].id)
-      return [...prev, ...created]
+
+      const start = parseInt(batchStartNum || '1', 10) || 1
+      const nextQueue = deduped.map((entry, idx) => {
+        const m = computeGeometryMetrics(entry.feature)
+        const prevHit = prev.find(
+          (q) =>
+            (q.feature.geometry.type !== 'Point') === (entry.feature.geometry.type !== 'Point') &&
+            Math.hypot(q.metrics.lon - m.lon, q.metrics.lat - m.lat) < 0.00009
+        )
+        if (prevHit) {
+          const updatedAddr = extractFeatureAddress(entry.feature.properties) || prevHit.address
+          return {
+            ...prevHit,
+            ugmNumber: String(start + idx),
+            address: updatedAddr,
+            feature: entry.feature,
+            metrics: m,
+          }
+        }
+        return createQueueItem(entry.feature, entry.sourceName, idx)
+      })
+      if (nextQueue.length > 0) {
+        setActiveId(nextQueue[nextQueue.length - 1].id)
+      }
+      return nextQueue
     })
   }
 
