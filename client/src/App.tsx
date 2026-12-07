@@ -143,6 +143,7 @@ export default function App() {
   const [multiPolySummary, setMultiPolySummary] = useState<
     Array<{ polygonIndex: number; cx: number; cy: number; rows: TemporalCountRow[] }>
   >([])
+  const [polyUgmMap, setPolyUgmMap] = useState<Record<number, string>>({})
   const [inspectorIdx, setInspectorIdx] = useState<number | null>(null)
 
   const activeItem = useMemo(
@@ -524,14 +525,12 @@ export default function App() {
     }
   }
 
-  const distributePolygonsToQueue = async (
-    rawPerImg: typeof lastMultiDetectRef.current,
-    summaries: Array<{ polygonIndex: number; cx: number; cy: number; rows: TemporalCountRow[] }>,
-    confThreshold: number
-  ): Promise<number> => {
-    if (rawPerImg.length === 0 || summaries.length < 2 || queue.length < 2) return 0
+  const computeGeoPolyMap = (
+    summaries: Array<{ polygonIndex: number; cx: number; cy: number; rows: TemporalCountRow[] }>
+  ): Record<number, string> => {
+    const mapping: Record<number, string> = {}
+    if (summaries.length === 0 || queue.length === 0) return mapping
 
-    // 1. Geographic 1-to-1 alignment: match each UGM (lon, lat) to its physical polygon (cx, cy)
     const lons = queue.map((q) => q.metrics.lon)
     const lats = queue.map((q) => q.metrics.lat)
     const minLon = Math.min(...lons)
@@ -562,12 +561,34 @@ export default function App() {
     })
     pairs.sort((a, b) => a.dist - b.dist)
 
-    const assignedQ = new Map<number, (typeof summaries)[number]>()
+    const usedQ = new Set<number>()
     const usedP = new Set<number>()
     for (const pair of pairs) {
-      if (assignedQ.has(pair.qIdx) || usedP.has(pair.pIdx)) continue
-      assignedQ.set(pair.qIdx, summaries[pair.pIdx])
+      if (usedQ.has(pair.qIdx) || usedP.has(pair.pIdx)) continue
+      usedQ.add(pair.qIdx)
       usedP.add(pair.pIdx)
+      mapping[summaries[pair.pIdx].polygonIndex] = queue[pair.qIdx].id
+    }
+    return mapping
+  }
+
+  const distributePolygonsToQueue = async (
+    rawPerImg: typeof lastMultiDetectRef.current,
+    summaries: Array<{ polygonIndex: number; cx: number; cy: number; rows: TemporalCountRow[] }>,
+    confThreshold: number,
+    explicitMap?: Record<number, string>
+  ): Promise<number> => {
+    if (rawPerImg.length === 0 || summaries.length === 0 || queue.length === 0) return 0
+
+    const activeMap = explicitMap || computeGeoPolyMap(summaries)
+    const assignedQ = new Map<number, (typeof summaries)[number]>()
+    for (const mp of summaries) {
+      const targetId = activeMap[mp.polygonIndex]
+      if (!targetId) continue
+      const qIdx = queue.findIndex((q) => q.id === targetId)
+      if (qIdx !== -1 && !assignedQ.has(qIdx)) {
+        assignedQ.set(qIdx, mp)
+      }
     }
 
     // 2. Render dedicated CROPPED historical images for EACH UGM showing ONLY its own area!
@@ -743,11 +764,13 @@ export default function App() {
           })
         }
         setMultiPolySummary(summaries)
-        if (queue.length >= 2) {
-          const assignedCount = await distributePolygonsToQueue(rawPerImg, summaries, confToUse)
+        const geoMap = computeGeoPolyMap(summaries)
+        setPolyUgmMap(geoMap)
+        if (queue.length >= 2 && summaries.length === queue.length) {
+          const assignedCount = await distributePolygonsToQueue(rawPerImg, summaries, confToUse, geoMap)
           notify(`Detecção concluída e ${assignedCount} área(s) recortadas automaticamente — 1 para cada UGM da fila!`)
         } else {
-          notify(`Detecção concluída em ${maxPolyIdx} polígonos isolados!`)
+          notify(`Detectados ${summaries.length} polígono(s) no print (${queue.length} UGM na fila). Confira o vínculo Área → UGM abaixo e clique em Distribuir!`)
         }
       } else {
         setMultiPolySummary([])
@@ -865,11 +888,13 @@ export default function App() {
           })
         }
         setMultiPolySummary(summaries)
-        if (queue.length >= 2) {
-          const assignedCount = await distributePolygonsToQueue(rawPerImg, summaries, detectMinConf)
+        const geoMap = computeGeoPolyMap(summaries)
+        setPolyUgmMap(geoMap)
+        if (queue.length >= 2 && summaries.length === queue.length) {
+          const assignedCount = await distributePolygonsToQueue(rawPerImg, summaries, detectMinConf, geoMap)
           notify(`SlimSAM concluído e ${assignedCount} área(s) recortadas automaticamente — 1 para cada UGM da fila!`)
         } else {
-          notify(`SlimSAM concluído em ${maxPolyIdx} polígonos!`)
+          notify(`SlimSAM detectou ${summaries.length} polígono(s) (${queue.length} UGM na fila). Confira o vínculo Área → UGM abaixo e clique em Distribuir!`)
         }
       } else {
         setMultiPolySummary([])
@@ -1842,120 +1867,51 @@ export default function App() {
                                 <button
                                   onClick={async () => {
                                     if (!activeItem || lastMultiDetectRef.current.length === 0) return
-                                    setBusyMessage('Recortando imagens históricas individuais para cada UGM da fila...')
+                                    setBusyMessage('Recortando imagens históricas individuais para cada UGM selecionada...')
                                     try {
-                                      // 1. Geographic alignment: match each UGM (lon, lat) to its physical polygon (cx, cy)
-                                      const lons = queue.map((q) => q.metrics.lon)
-                                      const lats = queue.map((q) => q.metrics.lat)
-                                      const minLon = Math.min(...lons)
-                                      const maxLon = Math.max(...lons)
-                                      const minLat = Math.min(...lats)
-                                      const maxLat = Math.max(...lats)
-                                      const spanLon = Math.max(1e-6, maxLon - minLon)
-                                      const spanLat = Math.max(1e-6, maxLat - minLat)
-
-                                      const pxs = multiPolySummary.map((p) => p.cx)
-                                      const pys = multiPolySummary.map((p) => p.cy)
-                                      const minPx = Math.min(...pxs)
-                                      const maxPx = Math.max(...pxs)
-                                      const minPy = Math.min(...pys)
-                                      const maxPy = Math.max(...pys)
-                                      const spanPx = Math.max(1e-6, maxPx - minPx)
-                                      const spanPy = Math.max(1e-6, maxPy - minPy)
-
-                                      const pairs: Array<{ qIdx: number; pIdx: number; dist: number }> = []
-                                      queue.forEach((q, qIdx) => {
-                                        const qx = (q.metrics.lon - minLon) / spanLon
-                                        const qy = (maxLat - q.metrics.lat) / spanLat
-                                        multiPolySummary.forEach((p, pIdx) => {
-                                          const px = (p.cx - minPx) / spanPx
-                                          const py = (p.cy - minPy) / spanPy
-                                          pairs.push({ qIdx, pIdx, dist: Math.hypot(qx - px, qy - py) })
-                                        })
-                                      })
-                                      pairs.sort((a, b) => a.dist - b.dist)
-                                      const assignedQ = new Map<number, (typeof multiPolySummary)[number]>()
-                                      const usedP = new Set<number>()
-                                      for (const pair of pairs) {
-                                        if (assignedQ.has(pair.qIdx) || usedP.has(pair.pIdx)) continue
-                                        assignedQ.set(pair.qIdx, multiPolySummary[pair.pIdx])
-                                        usedP.add(pair.pIdx)
-                                      }
-
-                                      // 2. Render dedicated CROPPED historical images for EACH UGM showing ONLY its own polygon!
-                                      const perUgmCropped = new Map<string, UgmQueueItem['histImages']>()
-                                      for (let qIdx = 0; qIdx < queue.length; qIdx++) {
-                                        const qItem = queue[qIdx]
-                                        const polySummary = assignedQ.get(qIdx)
-                                        if (!polySummary) continue
-                                        setBusyMessage(
-                                          `Gerando recortes exclusivos para UGM ${qItem.ugmNumber}/${qItem.ugmYear} (Área ${polySummary.polygonIndex})...`
-                                        )
-                                        const croppedImgs: UgmQueueItem['histImages'] = []
-                                        for (const yrEntry of lastMultiDetectRef.current) {
-                                          const targetPoly = yrEntry.polygons.find(
-                                            (p) => p.index === polySummary.polygonIndex
-                                          )
-                                          if (!targetPoly) continue
-                                          const bInPoly = yrEntry.buildings.filter(
-                                            (b) => b.polygonIndex === polySummary.polygonIndex
-                                          )
-                                          const row = polySummary.rows.find(
-                                            (r) => String(r.year) === String(yrEntry.img.year)
-                                          )
-                                          const croppedBundle = await renderCroppedPolygonBundle(
-                                            yrEntry.img.dataUrl,
-                                            yrEntry.img.year,
-                                            targetPoly,
-                                            bInPoly,
-                                            detectMinConf,
-                                            `UGM ${qItem.ugmNumber}/${qItem.ugmYear} (Área ${polySummary.polygonIndex})`,
-                                            row ? { added: row.added, removed: row.removed } : undefined
-                                          )
-                                          croppedImgs.push({
-                                            year: yrEntry.img.year,
-                                            dataUrl: croppedBundle.annotatedDataUrl,
-                                            annotatedDataUrl: croppedBundle.annotatedDataUrl,
-                                            cleanBgDataUrl: croppedBundle.cleanBgDataUrl,
-                                            autoBoxes: croppedBundle.autoBoxes,
-                                            detectedCount: bInPoly.length,
-                                            label: `UGM_${qItem.ugmNumber}_${yrEntry.img.year}`,
-                                          })
-                                        }
-                                        perUgmCropped.set(qItem.id, croppedImgs)
-                                      }
-
-                                      setQueue((prev) =>
-                                        prev.map((qItem, idx) => {
-                                          const poly = assignedQ.get(idx)
-                                          if (!poly) return qItem
-                                          const cropped = perUgmCropped.get(qItem.id)
-                                          return {
-                                            ...qItem,
-                                            occupancy: poly.rows,
-                                            histImages: cropped && cropped.length > 0 ? cropped : qItem.histImages,
-                                          }
-                                        })
+                                      const count = await distributePolygonsToQueue(
+                                        lastMultiDetectRef.current,
+                                        multiPolySummary,
+                                        detectMinConf,
+                                        polyUgmMap
                                       )
-                                      notify(
-                                        `Recortes exclusivos e contagens de ${assignedQ.size} área(s) atribuídos a cada UGM!`
-                                      )
+                                      notify(`Recortes exclusivos e contagens de ${count} área(s) atribuídos às UGMs!`)
                                     } finally {
                                       setBusyMessage('')
                                     }
                                   }}
                                   className="px-2.5 py-1 rounded bg-[#00897B] text-white text-[10px] font-bold hover:bg-[#007568]"
                                 >
-                                  Distribuir para a Fila ({Math.min(multiPolySummary.length, queue.length)} UGM)
+                                  Distribuir para a Fila ({Object.values(polyUgmMap).filter(Boolean).length} UGM)
                                 </button>
                               </div>
                               <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
                                 {multiPolySummary.map((mp) => {
                                   const last = mp.rows[mp.rows.length - 1]
+                                  const mappedId = polyUgmMap[mp.polygonIndex] || ''
                                   return (
-                                    <div key={mp.polygonIndex} className="bg-white border border-emerald-200 rounded px-2 py-1 text-[10px]">
-                                      <strong>Área {mp.polygonIndex}:</strong>{' '}
-                                      {last ? `Total ${last.total} (+${last.added} / -${last.removed} em ${last.year})` : '—'}
+                                    <div key={mp.polygonIndex} className="bg-white border border-emerald-200 rounded px-2 py-1 text-[10px] flex flex-col gap-1">
+                                      <div>
+                                        <strong>Área {mp.polygonIndex}:</strong>{' '}
+                                        {last ? `Total ${last.total} (+${last.added} / -${last.removed} em ${last.year})` : '—'}
+                                      </div>
+                                      <select
+                                        value={mappedId}
+                                        onChange={(e) =>
+                                          setPolyUgmMap((prev) => ({
+                                            ...prev,
+                                            [mp.polygonIndex]: e.target.value,
+                                          }))
+                                        }
+                                        className="w-full border border-slate-300 rounded px-1.5 py-0.5 text-[10px] bg-slate-50 text-slate-800"
+                                      >
+                                        <option value="">— Não atribuir —</option>
+                                        {queue.map((q) => (
+                                          <option key={q.id} value={q.id}>
+                                            UGM {q.ugmNumber}/{q.ugmYear} — {q.address || q.sourceName}
+                                          </option>
+                                        ))}
+                                      </select>
                                     </div>
                                   )
                                 })}
