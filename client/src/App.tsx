@@ -558,44 +558,62 @@ export default function App() {
   ): Record<number, string> => {
     const mapping: Record<number, string> = {}
     if (summaries.length === 0 || queue.length === 0) return mapping
+    if (summaries.length === 1) {
+      mapping[summaries[0].polygonIndex] = activeId || queue[0].id
+      return mapping
+    }
 
-    const lons = queue.map((q) => q.metrics.lon)
-    const lats = queue.map((q) => q.metrics.lat)
-    const minLon = Math.min(...lons)
-    const maxLon = Math.max(...lons)
-    const minLat = Math.min(...lats)
-    const maxLat = Math.max(...lats)
-    const spanLon = Math.max(1e-6, maxLon - minLon)
-    const spanLat = Math.max(1e-6, maxLat - minLat)
+    // Isotropic planar coordinates (handles Google Earth Pro camera rotation/tilt automatically!)
+    const meanLat = queue.reduce((acc, q) => acc + q.metrics.lat, 0) / queue.length
+    const cosLat = Math.cos((meanLat * Math.PI) / 180)
+    const normCloud = (pts: Array<[number, number]>) => {
+      const mx = pts.reduce((a, p) => a + p[0], 0) / pts.length
+      const my = pts.reduce((a, p) => a + p[1], 0) / pts.length
+      const centered = pts.map(([x, y]): [number, number] => [x - mx, y - my])
+      const rms = Math.sqrt(centered.reduce((a, [x, y]) => a + x * x + y * y, 0) / centered.length) || 1
+      return centered.map(([x, y]): [number, number] => [x / rms, y / rms])
+    }
 
-    const pxs = summaries.map((p) => p.cx)
-    const pys = summaries.map((p) => p.cy)
-    const minPx = Math.min(...pxs)
-    const maxPx = Math.max(...pxs)
-    const minPy = Math.min(...pys)
-    const maxPy = Math.max(...pys)
-    const spanPx = Math.max(1e-6, maxPx - minPx)
-    const spanPy = Math.max(1e-6, maxPy - minPy)
+    const qNorm = normCloud(queue.map((q) => [q.metrics.lon * cosLat, -q.metrics.lat]))
+    const aspect = 1.6
+    const pNorm = normCloud(summaries.map((p) => [p.cx * aspect, p.cy]))
 
-    const pairs: Array<{ qIdx: number; pIdx: number; dist: number }> = []
-    queue.forEach((q, qIdx) => {
-      const qx = (q.metrics.lon - minLon) / spanLon
-      const qy = (maxLat - q.metrics.lat) / spanLat
-      summaries.forEach((p, pIdx) => {
-        const px = (p.cx - minPx) / spanPx
-        const py = (p.cy - minPy) / spanPy
-        pairs.push({ qIdx, pIdx, dist: Math.hypot(qx - px, qy - py) })
+    let bestCost = Infinity
+    let bestPairs: Array<{ qIdx: number; pIdx: number }> = []
+
+    for (let deg = -60; deg <= 60; deg += 3) {
+      const rad = (deg * Math.PI) / 180
+      const ca = Math.cos(rad)
+      const sa = Math.sin(rad)
+      const rotP = pNorm.map(([x, y]): [number, number] => [x * ca - y * sa, x * sa + y * ca])
+
+      const pairs: Array<{ qIdx: number; pIdx: number; dist: number }> = []
+      qNorm.forEach(([qx, qy], qIdx) => {
+        rotP.forEach(([px, py], pIdx) => {
+          pairs.push({ qIdx, pIdx, dist: Math.hypot(qx - px, qy - py) })
+        })
       })
-    })
-    pairs.sort((a, b) => a.dist - b.dist)
+      pairs.sort((a, b) => a.dist - b.dist)
 
-    const usedQ = new Set<number>()
-    const usedP = new Set<number>()
-    for (const pair of pairs) {
-      if (usedQ.has(pair.qIdx) || usedP.has(pair.pIdx)) continue
-      usedQ.add(pair.qIdx)
-      usedP.add(pair.pIdx)
-      mapping[summaries[pair.pIdx].polygonIndex] = queue[pair.qIdx].id
+      const usedQ = new Set<number>()
+      const usedP = new Set<number>()
+      const assigned: Array<{ qIdx: number; pIdx: number }> = []
+      let cost = 0
+      for (const pair of pairs) {
+        if (usedQ.has(pair.qIdx) || usedP.has(pair.pIdx)) continue
+        usedQ.add(pair.qIdx)
+        usedP.add(pair.pIdx)
+        assigned.push({ qIdx: pair.qIdx, pIdx: pair.pIdx })
+        cost += pair.dist
+      }
+      if (cost < bestCost) {
+        bestCost = cost
+        bestPairs = assigned
+      }
+    }
+
+    for (const { qIdx, pIdx } of bestPairs) {
+      mapping[summaries[pIdx].polygonIndex] = queue[qIdx].id
     }
     return mapping
   }
