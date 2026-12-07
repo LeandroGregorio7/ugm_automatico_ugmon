@@ -643,7 +643,7 @@ export default function App() {
       const polySummary = assignedQ.get(qIdx)
       if (!polySummary) continue
       setBusyMessage(
-        `Separando recorte exclusivo para UGM ${qItem.ugmNumber}/${qItem.ugmYear} (Área ${polySummary.polygonIndex})...`
+        `Separando recorte exclusivo para UGM ${qItem.ugmNumber}/${qItem.ugmYear} (Área ${qIdx + 1})...`
       )
       const croppedImgs: UgmQueueItem['histImages'] = []
       for (const yrEntry of rawPerImg) {
@@ -657,7 +657,7 @@ export default function App() {
           targetPoly,
           bInPoly,
           confThreshold,
-          `UGM ${qItem.ugmNumber}/${qItem.ugmYear} (Área ${polySummary.polygonIndex})`,
+          `UGM ${qItem.ugmNumber}/${qItem.ugmYear} (Área ${qIdx + 1})`,
           row ? { added: row.added, removed: row.removed } : undefined
         )
         croppedImgs.push({
@@ -1814,10 +1814,12 @@ export default function App() {
                                   .map((mp) => {
                                   const last = mp.rows[mp.rows.length - 1]
                                   const mappedId = polyUgmMap[mp.polygonIndex] || ''
+                                  const matchedUgmIdx = queue.findIndex((q) => q.id === mappedId)
+                                  const displayAreaNum = matchedUgmIdx !== -1 ? matchedUgmIdx + 1 : mp.polygonIndex
                                   return (
                                     <div key={mp.polygonIndex} className="bg-white border border-emerald-200 rounded px-2 py-1 text-[10px] flex flex-col gap-1">
                                       <div>
-                                        <strong>Área {mp.polygonIndex}:</strong>{' '}
+                                        <strong>{matchedUgmIdx !== -1 ? `Área ${displayAreaNum}` : `Extra #${mp.polygonIndex}`}:</strong>{' '}
                                         {last ? `Total ${last.total} (+${last.added} / -${last.removed} em ${last.year})` : '—'}
                                       </div>
                                       <select
@@ -2738,37 +2740,34 @@ export default function App() {
             <div className="p-5 overflow-y-auto space-y-4 text-slate-700 leading-relaxed">
               <section className="space-y-1.5">
                 <h4 className="text-xs font-bold uppercase tracking-wider text-[#0F3D5E] border-b border-slate-200 pb-1">
-                  1. Análise Espacial de Interferências e Plotagem Automática (ArcGIS Enterprise)
+                  1. Análise Espacial de Interferências no Portal Monitora/DF (ArcGIS Enterprise)
                 </h4>
                 <p>
-                  A aplicação conecta-se via <strong>OAuth 2.0 (Authorization Code)</strong> ao Portal institucional da DF Legal
-                  (<code>monitora.dflegal.df.gov.br/portal</code>) utilizando o <strong>ArcGIS Maps SDK for JavaScript 4.33</strong> (<code>@arcgis/core</code>) e carrega nativamente o WebMap operacional de referência.
+                  A aplicação conecta-se via <strong>OAuth 2.0 (Authorization Code)</strong> ao portal institucional <strong>Monitora/DF</strong>
+                  (<code>monitora.dflegal.df.gov.br/portal</code>) utilizando o <strong>ArcGIS Maps SDK for JavaScript 4.33</strong> (<code>@arcgis/core</code>) e consulta todas as camadas operacionais do WebMap de referência.
                 </p>
                 <ul className="list-disc pl-5 space-y-1">
-                  <li><strong>Descoberta recursiva de camadas:</strong> todas as <code>FeatureLayer</code> dentro dos grupos do WebMap são indexadas e classificadas automaticamente na ordem oficial da UGMON: <strong>1º Situação Fundiária → 2º Situação Urbanística → 3º Situação Ambiental → 4º Outras</strong>.</li>
-                  <li><strong>Cruzamento espacial (Overlay):</strong> para cada polígono ou ponto na fila (desenho via <code>SketchViewModel</code>, KML/KMZ, GeoJSON, Shapefile <code>.zip</code> ou coordenadas WGS84 / UTM 23S SIRGAS 2000), executa-se consulta topológica <code>intersects</code> retornando os atributos oficiais da feição.</li>
-                  <li><strong>Extração de simbologia e captura isolada:</strong> para cada camada marcada na triagem, o motor lê a cor e a classe reais do <code>Renderer</code> do ArcGIS (<code>SimpleRenderer</code>, <code>UniqueValueRenderer</code> ou <code>ClassBreaksRenderer</code>), oculta as demais camadas, aguarda o término da renderização WebGL (<code>!layerView.updating &amp;&amp; !view.updating</code>), captura a tela em alta resolução (<code>view.takeScreenshot</code>) e compõe o cartão de legenda/atributos no canto superior direito.</li>
-                  <li><strong>Geração dos documentos:</strong> o relatório espelha integralmente o modelo institucional UGM em <strong>Word (.docx OOXML nativo)</strong>, <strong>PDF (jsPDF nativo)</strong>, <strong>PNG multi-página</strong> e <strong>Lote Completo (.zip)</strong>.</li>
+                  <li><strong>Pareamento automático Ponto + Polígono (KML, KMZ, GeoJSON e Shapefile .zip):</strong> quando um arquivo traz pontos de referência e polígonos (croquis) sobrepostos, o motor funde cada par em <strong>1 único UGM</strong> sem duplicação — executando a interferência espacial sobre o <strong>polígono</strong> e preservando a <strong>coordenada exata do ponto</strong> como referência no mapa e no cabeçalho. Pontos isolados (sem polígono) executam interferência sobre o próprio ponto.</li>
+                  <li><strong>Ordenação oficial e leitura de atributos:</strong> as camadas intersectadas (<code>spatialRelationship = &apos;intersects&apos;</code>) são ordenadas em <strong>1º Situação Fundiária → 2º Situação Urbanística → 3º Situação Ambiental → 4º Outras</strong>. No <strong>PDOT/2026</strong>, extrai-se automaticamente <em>Macrozona + Classe de Zoneamento Urbano/Rural + Sigla</em>; em <strong>Ações Judiciais</strong>, exibem-se <em>Processo CNJ/PJe</em> e <em>SEI</em> com pop-up legível exclusivo; nas demais camadas, gera-se legenda limpa (cor real da feição + nome da classe).</li>
+                  <li><strong>Mapa de Localização Geral e Exportação:</strong> o Mapa 1 incorpora o encarte de localização geral (RA/DF) e o relatório é gerado nativamente em <strong>Word (.docx OOXML)</strong>, <strong>PDF (jsPDF)</strong>, <strong>PNG multi-página</strong> e <strong>Lote Completo (.zip)</strong>.</li>
                 </ul>
               </section>
 
               <section className="space-y-1.5">
                 <h4 className="text-xs font-bold uppercase tracking-wider text-[#0F3D5E] border-b border-slate-200 pb-1">
-                  2. Metodologia de Detecção Automática de Edificações (Visão Computacional Client-Side)
+                  2. Segmentação de Edificações, Pareamento Multi-Áreas &amp; MobileSAM ONNX (Client-Side)
                 </h4>
                 <p>
-                  Para rodar 100% no navegador (GitHub Pages estático) sem servidor GPU externo, a detecção de construções em prints históricos do Google Earth Pro utiliza um <strong>pipeline determinístico espectral-morfológico</strong> calibrado para coberturas urbanas do Distrito Federal/Cerrado (telha cerâmica, fibrocimento, metálica/branca e caixas d&apos;água):
+                  Toda a análise histórica sobre prints do <strong>Google Earth Pro</strong> roda 100% no navegador (GitHub Pages estático, sem servidor externo), combinando dois motores complementares:
                 </p>
                 <ol className="list-decimal pl-5 space-y-1">
-                  <li><strong>Isolamento Opcional por Máscara de Borda Colorida no RGB (Amarela, Vermelha ou Ciano):</strong> detecta pixels saturados da linha desenhada no Google Earth Pro, fecha micro-quebras (dilatação 3×3 + agrupamento) e reconstrói cada polígono via <em>Fecho Convexo (Andrew&apos;s Monotone Chain)</em>, descartando alfinetes e restringindo a contagem estritamente ao interior de cada área (suportando 1 ou múltiplos polígonos no mesmo print).</li>
-                  <li><strong>Normalização Radiométrica Adaptativa (Percentil 2%–98% por canal RGB):</strong> equaliza contraste e balanço de branco entre datas distintas, compensando neblina atmosférica ou dominância azulada entre imagens de anos diferentes.</li>
-                  <li><strong>Supressão de Vegetação e Discriminação Espectral:</strong> aplica o <em>Excess Green Index</em> (<code>ExG = 2G − R − B</code>) e limiares no espaço de cor <strong>HSV</strong> para eliminar vegetação/sombras e pontuar assinaturas de telhados.</li>
-                  <li><strong>Gradiente de Borda (Operador de Sobel 3×3):</strong> mede o contraste estrutural local para diferenciar edificações (bordas e sombras nítidas) de solo exposto ou estradas lisas.</li>
-                  <li><strong>Filtragem Morfológica (Abertura 3×3) e Componentes Conectados (BFS 4-conectado):</strong> remove ruídos isolados, agrupa pixels contíguos e filtra objetos por <strong>área mínima (px²)</strong>, razão de aspecto (<code>≤ 4,2</code>) e taxa de preenchimento retangular (<code>≥ 0,28</code>), gerando um <strong>índice de confiança (0,38–0,98)</strong>.</li>
-                  <li><strong>Calibração Prévia &amp; Matching Temporal:</strong> o analisador prévio avalia a estabilidade interanual (coeficiente de variação) para sugerir o intervalo ótimo de confiança e tamanho de pixel. Por fim, centroides normalizados são pareados entre anos consecutivos para calcular automaticamente <strong>Adições (Novas)</strong>, <strong>Remoções</strong> e <strong>Total Existente</strong>.</li>
+                  <li><strong>Isolamento de Múltiplos Polígonos e Alinhamento Procrustes (Invariante à Rotação):</strong> a máscara RGB (<em>Borda Ciano, Amarela ou Vermelha</em>) separa cada polígono desenhado no Google Earth Pro e faz o pareamento geográfico 1-para-1 com os UGMs da fila (testando rotações de câmera de <code>-60°</code> a <code>+60°</code>), recortando automaticamente a imagem exclusiva de cada UGM na ordem exata da fila (<code>Área 1..N</code>).</li>
+                  <li><strong>Detector Espectral-Morfológico por Contorno Poligonal:</strong> aplica normalização radiométrica (2%–98%), supressão de vegetação/solo exposto (<em>ExG</em> + HSV), fechamento morfológico de 2 passos (para manter telhados de duas águas e galpões unidos), filtro de borda (<em>Sobel</em>), retangularidade orientada (OBB) e extração do contorno real (<em>Moore-Neighbor + Douglas-Peucker</em>), com controles manuais de <em>Confiança, px², Forma, Borda e Cores de Telhado</em>.</li>
+                  <li><strong>Segmentação Interativa com MobileSAM ONNX (<code>onnxruntime-web</code> WASM):</strong> dentro do editor de imagens, o modelo <strong>MobileSAM</strong> (encoder leve <code>1024×1024</code> + decoder oficial da Meta em ONNX, rodando em <code>WASM numThreads=1 + SIMD</code> com cache local) codifica a imagem uma única vez (~2 s em CPU) e segmenta qualquer telhado, galpão, desmatamento ou área de entulho em <strong>~15 ms por clique</strong>.</li>
+                  <li><strong>Edição Vetorial, Ocorrências e Propagação Temporal:</strong> o editor permite apagar segmentos automáticos errados (<em>Borracha</em>), vetorizar edificações (<code>+1</code> na contagem) ou registrar ocorrências e rótulos (<em>Desmatamento, Limpeza, Cercamento, Despejo de Entulho, Esgoto, Aterro, Observação</em>) sem alterar a contagem de edificações. Desenhos aplicados em um ano propagam automaticamente para os anos posteriores até serem apagados.</li>
                 </ol>
                 <p className="bg-amber-50 border border-amber-200 rounded p-2 text-[11px] text-amber-900">
-                  <strong>Limitação Cartográfica:</strong> as detecções automáticas e os prints do Google Earth Pro constituem aproximações indicativas sem precisão cartográfica (não atendem ao PEC-A), devendo ser validadas pelo analista na lupa de inspeção e, quando necessário, complementadas por vistoria em campo.
+                  <strong>Limitação Cartográfica:</strong> as detecções automáticas, segmentações assistidas e prints do Google Earth Pro constituem aproximações indicativas sem precisão cartográfica (não atendem ao PEC-A), devendo ser confirmadas em vistoria de campo.
                 </p>
               </section>
 
@@ -2777,11 +2776,13 @@ export default function App() {
                   3. Referências Bibliográficas e Normativas
                 </h4>
                 <ul className="list-disc pl-5 space-y-1 text-[11px]">
-                  <li><strong>Woebbecke, D. M., Meyer, G. E., Von Bargen, K., &amp; Mortensen, D. A. (1995).</strong> <em>Color indices for weed identification under various soil, residue, and lighting conditions.</em> Transactions of the ASAE, 38(1), 259–269. (Fundamentação do índice ExG).</li>
-                  <li><strong>Sobel, I., &amp; Feldman, G. (1968).</strong> <em>A 3×3 Isotropic Gradient Operator for Image Processing.</em> Stanford Artificial Intelligence Project (SAIL).</li>
-                  <li><strong>Gonzalez, R. C., &amp; Woods, R. E. (2018).</strong> <em>Digital Image Processing</em> (4th ed.). Pearson. (Normalização radiométrica por percentis, abertura morfológica e rotulagem de componentes conectados).</li>
-                  <li><strong>Esri (2025).</strong> <em>ArcGIS Maps SDK for JavaScript 4.33 — FeatureLayer Query, Renderer &amp; MapView.takeScreenshot API.</em></li>
-                  <li><strong>Distrito Federal (2026).</strong> <em>Plano Diretor de Ordenamento Territorial (PDOT — LC nº 1.065/2026), IDE/DF Geoportal (SEDUH), SISDIA (SEMA/IBRAM) e Terrageo Lite (Terracap).</em></li>
+                  <li><strong>Zhang, C., Han, D., Qiao, Y., Kim, J. U., Bae, S.-H., Lee, S., &amp; Hong, C. S. (2023).</strong> <em>Faster Segment Anything: Towards Lightweight SAM for Mobile Applications (MobileSAM).</em> arXiv:2306.14289.</li>
+                  <li><strong>Kirillov, A., et al. (2023).</strong> <em>Segment Anything (SAM).</em> Meta AI Research / ICCV 2023.</li>
+                  <li><strong>Woebbecke, D. M., Meyer, G. E., Von Bargen, K., &amp; Mortensen, D. A. (1995).</strong> <em>Color indices for weed identification under various soil, residue, and lighting conditions.</em> Transactions of the ASAE, 38(1), 259–269. (Índice ExG).</li>
+                  <li><strong>Sobel, I., &amp; Feldman, G. (1968).</strong> <em>A 3×3 Isotropic Gradient Operator for Image Processing.</em> Stanford AI Lab.</li>
+                  <li><strong>Gonzalez, R. C., &amp; Woods, R. E. (2018).</strong> <em>Digital Image Processing</em> (4th ed.). Pearson. (Morfologia matemática, Moore-Neighbor e componentes conectados).</li>
+                  <li><strong>Douglas, D. H., &amp; Peucker, T. K. (1973).</strong> <em>Algorithms for the reduction of the number of points required to represent a digitized line.</em> Cartographica, 10(2), 112–122.</li>
+                  <li><strong>Esri (2025) &amp; Distrito Federal (2026).</strong> <em>ArcGIS Maps SDK for JavaScript 4.33</em>, <em>PDOT (LC nº 1.065/2026)</em>, <em>Monitora/DF (DF Legal)</em>, <em>Geoportal (SEDUH)</em>, <em>SISDIA (SEMA/IBRAM)</em> e <em>Terrageo (Terracap)</em>.</li>
                 </ul>
               </section>
             </div>
@@ -2821,37 +2822,39 @@ export default function App() {
             <div className="p-5 overflow-y-auto space-y-4 text-slate-700 leading-relaxed">
               <ol className="list-decimal pl-5 space-y-2.5">
                 <li>
-                  <strong>Acesso ao WebMap Oficial da DF Legal:</strong> ao abrir o aplicativo, autentique-se com sua conta do Portal ArcGIS Enterprise (<code>monitora.dflegal.df.gov.br</code>). O selo verde no topo direito confirma quantas camadas operacionais foram carregadas (ex.: 64 camadas).
+                  <strong>Acesso ao Portal Monitora/DF:</strong> ao abrir o aplicativo, autentique-se com sua conta institucional (<code>monitora.dflegal.df.gov.br</code>). O selo verde no topo direito confirma quantas camadas operacionais foram conectadas.
                 </li>
                 <li>
-                  <strong>Aba 1 — Entrada &amp; Lote:</strong> insira uma ou várias áreas/pontos de fiscalização de três formas: desenhando direto no mapa (<em>Polígono, Retângulo ou Ponto</em>), arrastando um ou múltiplos arquivos (<strong>KML, KMZ, GeoJSON ou Shapefile .zip</strong>) ou colando coordenadas (WGS84 ou UTM 23S SIRGAS 2000). Preencha o <strong>N.º UGM Inicial, Ano, Data, Processo SEI, Endereço e Responsável</strong> — os dados sincronizam automaticamente com toda a fila em ordem sequencial. Clique em <strong>Rodar Análise em Lote</strong>.
+                  <strong>Aba 1 — Entrada &amp; Lote:</strong> suba seu arquivo <strong>KML, KMZ, GeoJSON ou Shapefile (.zip)</strong> (ou desenhe no mapa / cole coordenadas). Se o arquivo contiver <strong>Pontos + Polígonos sobrepostos</strong>, o sistema une cada par automaticamente em <strong>1 único UGM</strong> (sem duplicar), usando o polígono para interferência e o ponto como coordenada exata de referência. Preencha <strong>N.º UGM Inicial, Ano, Data, SEI e Responsável</strong> e clique em <strong>Rodar Análise em Lote</strong>.
                 </li>
                 <li>
-                  <strong>Aba 2 — Triagem de Interferências &amp; Captura:</strong> o sistema agrupa todas as sobreposições encontradas na ordem oficial (<strong>Fundiária → Urbanística → Ambiental</strong>). Desmarque as camadas que não interessam ao caso (use <em>Aplicar ao Lote</em> se quiser o mesmo filtro para vários relatórios) e clique em <strong>Capturar Item</strong> (ou <strong>Capturar Lote</strong>). O app isola cada camada automaticamente no WebMap, captura o mapa oficial com o cartão de legenda/atributos e avança para o relatório.
+                  <strong>Aba 2 — Triagem de Interferências &amp; Captura:</strong> deixe a chave em <strong>Aplicar ao Lote (Todas)</strong> para ver o consolidado de todas as camadas encontradas nos UGMs, desmarque o que não entra no relatório e clique em <strong>Capturar Lote</strong> (ou <em>Capturar Item</em>). Cada mapa já é salvo com a legenda limpa (e pop-up completo exclusivo em Ações Judiciais).
                 </li>
                 <li>
-                  <strong>Aba 3 — Ocupação Histórica &amp; Detecção Automática de Construções:</strong>
+                  <strong>Aba 3 — Série Histórica, Recorte Multi-Áreas &amp; MobileSAM (1 Clique):</strong>
                   <ul className="list-disc pl-5 mt-1 space-y-1">
-                    <li>Arraste ou selecione os prints anuais do <strong>Google Earth Pro</strong> (contendo 1 ou vários polígonos desenhados) e ajuste o ano de cada miniatura caso necessário.</li>
-                    <li><strong>Máscara no Print RGB (Recomendado):</strong> selecione a cor da borda usada no Google Earth Pro (<strong>Borda Amarela</strong>, <strong>Borda Vermelha</strong> ou <strong>Borda Ciano</strong>) — ou deixe em <em>Imagem Inteira</em>. Com a máscara ativa, o sistema isola cada polígono desenhado (mesmo com linha fina de 1 px sobre telhados claros), ignora alfinetes e conta edificações <strong>estritamente dentro de cada área</strong>, destacando-as com selos individuais (<code>Área 1: N</code>, <code>Área 2: M</code>).</li>
-                    <li><strong>Múltiplos Polígonos no Mesmo Print:</strong> quando 2 ou mais polígonos forem detectados na mesma vista, aparece um quadro verde com o resumo de cada área e o botão <strong>Distribuir para a Fila (N UGM)</strong>, enviando automaticamente a tabela temporal (<code>Total / +Novas / -Removidas</code>) de cada polígono para o respectivo relatório da fila.</li>
-                    <li>Clique em <strong>Analisar Intervalo Ideal</strong>: o algoritmo faz uma varredura prévia com normalização anti-neblina (2%–98% RGB) e exibe as prévias de <strong>Confiança Mínima</strong> (<code>0,46–0,74</code>) e de <strong>Tamanho Mínimo de Pixel</strong> (<code>12–60 px²</code>), destacando em verde o ponto ótimo de estabilidade entre anos.</li>
-                    <li>Clique em <strong>Detectar &amp; Quantificar</strong> (ou em qualquer corte sugerido) para gerar as imagens anotadas com <strong>Total, +Novas e -Removidas</strong> e preencher a tabela automaticamente.</li>
-                    <li>Clique em qualquer miniatura para abrir a <strong>Janela Auxiliar Ampliada</strong> com zoom de <code>100% a 300%</code> e conferir as detecções; se desejar, ajuste manualmente qualquer valor na tabela e clique em <strong>Aplicar no Relatório</strong>.</li>
+                    <li>Exporte os prints anuais no <strong>Google Earth Pro</strong> via <em>Arquivo → Salvar → Salvar imagem</em> (sem o painel lateral) com os polígonos desenhados em espessura visível (ex.: ciano, amarelo ou vermelho) e suba todos os anos na Aba 3.</li>
+                    <li>Em <strong>Máscara no Print RGB</strong>, selecione a cor da borda usada (ex.: <strong>Borda Ciano</strong>) e clique em <strong>Detectar Edificações</strong>.</li>
+                    <li><strong>Múltiplos polígonos no mesmo print:</strong> o sistema alinha automaticamente os polígonos (mesmo com câmera rotacionada no Google Earth) na ordem exata da fila (<strong>Área 1..N</strong>). Se encontrar o número exato de UGMs, já recorta e distribui sozinho; se aparecer algum objeto extra da mesma cor, ele fica como <em>Não atribuir</em> — basta conferir os seletores e clicar em <strong>Distribuir para a Fila</strong>.</li>
+                    <li><strong>Revisão fina no Editor + MobileSAM (1 Clique):</strong> selecione um UGM, clique na miniatura do ano mais antigo (ex.: <code>2018</code>) e use:
+                      <ul className="list-disc pl-5 mt-0.5 space-y-0.5">
+                        <li><strong>Apagar Segmento/Traço:</strong> clique sobre qualquer segmento automático falso para removê-lo.</li>
+                        <li><strong>MobileSAM (1 Clique):</strong> selecione o tipo do desenho (<strong>Edificação (+1)</strong> ou ocorrências como <em>Desmatamento, Limpeza, Cercamento, Entulho, Esgoto, Aterro, Observação</em>) e clique <strong>1 vez</strong> no centro do telhado ou área para o MobileSAM recortar o polígono exato (~15 ms/clique após o carregamento inicial em cache).</li>
+                        <li><strong>Texto / Rótulo e Observação na imagem:</strong> insira etiquetas legíveis ou uma faixa de observação no rodapé da figura.</li>
+                      </ul>
+                    </li>
+                    <li><strong>Propagação entre anos:</strong> ao clicar em <strong>Aplicar no Relatório</strong> no primeiro ano, os desenhos e rótulos aparecem automaticamente nos anos seguintes. Se uma edificação for removida em um ano posterior, abra aquele ano, apague o polígono com a borracha e clique em <strong>Aplicar no Relatório</strong>.</li>
                   </ul>
                 </li>
                 <li>
-                  <strong>Aba 4 — Revisão de Textos e Exportação:</strong> as camadas e os mapas vêm travados automaticamente na ordem oficial. Clique nos textos sublinhados (cabeçalho, introdução, observações finais e assinatura) se quiser personalizar alguma frase. O quadro <strong>OBSERVAÇÕES</strong> já inclui o resumo tabular das situações, a tabela de edificações e o gráfico de 3 séries (<em>Total, Adições e Remoções</em>).
-                </li>
-                <li>
-                  <strong>Baixar os Arquivos Finais:</strong> escolha <strong>Word (.docx)</strong> (no mesmo layout de quadro do PDF e 100% editável), <strong>PDF</strong>, <strong>PNGs (Todas)</strong> (ZIP com todas as pranchas em alta resolução) ou <strong>Lote Completo ZIP</strong> (gera uma pasta por relatório contendo Word + PDF + todos os PNGs).
+                  <strong>Aba 4 — Revisão de Textos e Exportação:</strong> revise cabeçalho, introdução, observações e assinatura (todos editáveis com clique) e baixe em <strong>Word (.docx)</strong>, <strong>PDF</strong>, <strong>PNGs (Todas)</strong> ou <strong>Lote Completo ZIP</strong>.
                 </li>
               </ol>
 
               <div className="bg-sky-50 border border-sky-200 rounded-lg p-3 space-y-1 text-[11px]">
-                <div className="font-bold text-[#0F3D5E]">Resumo do Algoritmo de Detecção (Referência Rápida):</div>
+                <div className="font-bold text-[#0F3D5E]">Resumo Técnico (Referência Rápida):</div>
                 <p>
-                  Motor client-side baseado em <strong>Normalização Radiométrica (2%–98%)</strong> + <strong>Índice ExG</strong> (Woebbecke et al., 1995) + <strong>HSV</strong> + <strong>Gradiente de Sobel</strong> (Sobel &amp; Feldman, 1968) + <strong>Abertura Morfológica e Componentes Conectados</strong> (Gonzalez &amp; Woods, 2018) + <strong>Matching Temporal por Centroides</strong>. Para detalhes completos e referências bibliográficas, consulte o botão <strong>Metodologia</strong> no topo.
+                  Integração nativa <strong>Monitora/DF (ArcGIS 4.33)</strong> + pareamento <strong>Ponto/Polígono</strong> + alinhamento <strong>Procrustes</strong> + segmentação espectral-morfológica (<em>ExG + Sobel + Moore-Neighbor/Douglas-Peucker</em>) + <strong>MobileSAM ONNX</strong> (<code>onnxruntime-web</code> WASM em cache local). Detalhes e referências completas no botão <strong>Metodologia</strong>.
                 </p>
               </div>
             </div>
