@@ -172,6 +172,16 @@ export function parseKMLText(kmlText: string): SimpleGeoJSONFeature[] {
     const pts = Array.from(pm.getElementsByTagName('Point'))
 
     if (polys.length > 0) {
+      // If MultiGeometry inside the same Placemark also has a <Point>, preserve it as _refPoint!
+      if (pts.length > 0 && !props._refPoint) {
+        const ptCoordsEl = pts[0].getElementsByTagName('coordinates')[0]
+        if (ptCoordsEl?.textContent) {
+          const [plon, plat] = ptCoordsEl.textContent.trim().split(',').map(Number)
+          if (!Number.isNaN(plon) && !Number.isNaN(plat)) {
+            props._refPoint = [plon, plat]
+          }
+        }
+      }
       polys.forEach((polyEl) => {
         const coordsEl = polyEl.getElementsByTagName('coordinates')[0]
         if (coordsEl?.textContent) {
@@ -309,7 +319,7 @@ function pointOverlapsPolygonFeature(lon: number, lat: number, polyFeat: SimpleG
     if (!ring || ring.length < 3) continue
     if (pointInGeoRing(lon, lat, ring)) return true
     // Also match points placed right on the polygon boundary (~20m tolerance)
-    if (distPointToRingDeg(lon, lat, ring) <= 0.00018) return true
+    if (distPointToRingDeg(lon, lat, ring) <= 0.00035) return true
   }
   return false
 }
@@ -377,5 +387,21 @@ export function deduplicateOverlappingPointsAndPolygons(
     consumedPointIndices.add(i)
   }
 
-  return cloned.filter((_, idx) => !consumedPointIndices.has(idx))
+  const afterPointMerge = cloned.filter((_, idx) => !consumedPointIndices.has(idx))
+
+  // Also deduplicate identical geometries (e.g. same KML/polygon/point uploaded twice)
+  const unique: typeof afterPointMerge = []
+  const seenCenters: Array<{ lon: number; lat: number; isPoly: boolean }> = []
+  for (const item of afterPointMerge) {
+    const m = computeGeometryMetrics(item.feature)
+    const isPoly = item.feature.geometry.type !== 'Point'
+    const dup = seenCenters.some(
+      (s) => s.isPoly === isPoly && Math.hypot(s.lon - m.lon, s.lat - m.lat) < 0.00009
+    )
+    if (!dup) {
+      seenCenters.push({ lon: m.lon, lat: m.lat, isPoly })
+      unique.push(item)
+    }
+  }
+  return unique
 }
