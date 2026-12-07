@@ -261,36 +261,8 @@ export function extractDrawnPolygons(
 
     const bw = maxX - minX
     const bh = maxY - minY
-    if (bw >= 30 && bh >= 30 && pts.length >= 45) {
+    if (bw >= 16 && bh >= 16 && pts.length >= 25) {
       clusters.push({ pts, minX, minY, maxX, maxY })
-    }
-  }
-
-  const pad = 16
-  let merged = true
-  while (merged) {
-    merged = false
-    for (let i = 0; i < clusters.length; i++) {
-      for (let j = i + 1; j < clusters.length; j++) {
-        const a = clusters[i]
-        const b = clusters[j]
-        const overlaps =
-          a.minX - pad <= b.maxX &&
-          a.maxX + pad >= b.minX &&
-          a.minY - pad <= b.maxY &&
-          a.maxY + pad >= b.minY
-        if (overlaps) {
-          a.pts = a.pts.concat(b.pts)
-          a.minX = Math.min(a.minX, b.minX)
-          a.minY = Math.min(a.minY, b.minY)
-          a.maxX = Math.max(a.maxX, b.maxX)
-          a.maxY = Math.max(a.maxY, b.maxY)
-          clusters.splice(j, 1)
-          merged = true
-          break
-        }
-      }
-      if (merged) break
     }
   }
 
