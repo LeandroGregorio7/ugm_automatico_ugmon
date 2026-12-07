@@ -16,7 +16,7 @@ import {
   X,
 } from 'lucide-react'
 import type { ManualAnnotationShape } from '@/types/ugm'
-import { segmentAtPointWithSam } from '@/lib/sam-detector'
+import { segmentClickWithMobileSam } from '@/lib/mobilesam-onnx'
 
 export type DrawTool =
   | 'point'
@@ -26,7 +26,7 @@ export type DrawTool =
   | 'polygon'
   | 'freehand'
   | 'text'
-  | 'sam'
+  | 'mobilesam'
   | 'eraser'
 
 export type AnnotationCategoryKey =
@@ -635,11 +635,11 @@ export default function ImageAnnotationEditor({
       eraseAt(pt)
       return
     }
-    if (tool === 'sam') {
+    if (tool === 'mobilesam') {
       if (samBusy) return
       setSamBusy(true)
-      setSamStatus('Preparando SlimSAM...')
-      void segmentAtPointWithSam(activeBgSrc, pt.x, pt.y, imgSize.w, imgSize.h, setSamStatus)
+      setSamStatus('Preparando MobileSAM ONNX...')
+      void segmentClickWithMobileSam(activeBgSrc, pt.x, pt.y, imgSize.w, imgSize.h, setSamStatus)
         .then((res) => {
           if (res && res.polygon.length >= 3) {
             commitState(
@@ -658,13 +658,13 @@ export default function ImageAnnotationEditor({
               ],
               autoBoxes
             )
-            setSamStatus(`Segmentado (IoU ${res.score.toFixed(2)})`)
+            setSamStatus(`MobileSAM segmentado (IoU ${res.score.toFixed(2)}) — clique no próximo telhado!`)
           } else {
-            setSamStatus('Nenhum objeto distinto neste ponto.')
+            setSamStatus('Nenhum objeto isolado neste clique — tente clicar no centro do telhado.')
           }
         })
         .catch((err) => {
-          setSamStatus(`Erro SlimSAM: ${err instanceof Error ? err.message : String(err)}`)
+          setSamStatus(`Erro MobileSAM: ${err instanceof Error ? err.message : String(err)}`)
         })
         .finally(() => {
           setSamBusy(false)
@@ -826,7 +826,7 @@ export default function ImageAnnotationEditor({
 
   const toolButtons: Array<{ key: DrawTool; label: string; icon: React.ReactNode }> = [
     { key: 'eraser', label: 'Apagar Segmento/Traço', icon: <Eraser className="w-3.5 h-3.5" /> },
-    { key: 'sam', label: 'Varinha SAM (IA)', icon: samBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" /> },
+    { key: 'mobilesam', label: 'MobileSAM (1 Clique)', icon: samBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" /> },
     { key: 'text', label: 'Texto / Rótulo', icon: <Type className="w-3.5 h-3.5" /> },
     { key: 'rect', label: 'Retângulo', icon: <Square className="w-3.5 h-3.5" /> },
     { key: 'point', label: 'Ponto', icon: <MapPin className="w-3.5 h-3.5" /> },
@@ -905,7 +905,7 @@ export default function ImageAnnotationEditor({
                   tool === tb.key
                     ? tb.key === 'eraser'
                       ? 'bg-rose-600 text-white border-rose-600'
-                      : tb.key === 'sam'
+                      : tb.key === 'mobilesam'
                       ? 'bg-indigo-600 text-white border-indigo-600'
                       : 'bg-[#0079C1] text-white border-[#0079C1]'
                     : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
@@ -1059,8 +1059,8 @@ export default function ImageAnnotationEditor({
             />
           </div>
           <span className="text-[10px] text-slate-500">
-            {tool === 'sam'
-              ? samStatus || 'Clique 1x em cima de qualquer galpão, casa, desmatamento ou entulho para o SlimSAM recortar o polígono.'
+            {tool === 'mobilesam'
+              ? samStatus || 'Clique 1x no centro de qualquer telhado, galpão, desmatamento ou entulho (MobileSAM ONNX ~15ms/clique).'
               : tool === 'eraser'
               ? 'Clique sobre qualquer segmento automático, forma ou rótulo para apagar.'
               : tool === 'text'
