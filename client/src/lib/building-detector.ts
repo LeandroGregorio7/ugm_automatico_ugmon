@@ -1087,16 +1087,6 @@ export async function renderAnnotatedDetectionImage(
   for (const poly of polygons) {
     if (poly.hull.length < 3) continue
     ctx.save()
-    ctx.beginPath()
-    ctx.moveTo(poly.hull[0][0], poly.hull[0][1])
-    for (let i = 1; i < poly.hull.length; i++) ctx.lineTo(poly.hull[i][0], poly.hull[i][1])
-    ctx.closePath()
-    ctx.fillStyle = 'rgba(34, 211, 238, 0.11)'
-    ctx.fill()
-    ctx.lineWidth = 2.4
-    ctx.strokeStyle = '#22D3EE'
-    ctx.stroke()
-
     const countInPoly = buildings.filter((b) => b.polygonIndex === poly.index).length
     const [bx, by] = [poly.bbox[0], Math.max(34, poly.bbox[1] - 4)]
     const badge = `Área ${poly.index}: ${countInPoly}`
@@ -1351,22 +1341,7 @@ export async function renderCroppedPolygonBundle(
   const mapX = (ax: number) => ((ax * scaleBack - cropX0) / cropW) * outW
   const mapY = (ay: number) => ((ay * scaleBack - cropY0) / cropH) * outH
 
-  // Draw ONLY this polygon's outline
-  if (polygon.hull.length >= 3) {
-    ctx.save()
-    ctx.beginPath()
-    ctx.moveTo(mapX(polygon.hull[0][0]), mapY(polygon.hull[0][1]))
-    for (let i = 1; i < polygon.hull.length; i++) {
-      ctx.lineTo(mapX(polygon.hull[i][0]), mapY(polygon.hull[i][1]))
-    }
-    ctx.closePath()
-    ctx.fillStyle = 'rgba(34, 211, 238, 0.10)'
-    ctx.fill()
-    ctx.lineWidth = 3
-    ctx.strokeStyle = '#FACC15'
-    ctx.stroke()
-    ctx.restore()
-  }
+  // Keep original Google Earth polygon untouched (zero synthetic yellow/cyan convex hull overlay!)
 
   // Save clean cropped background BEFORE drawing segmented roofs (for erasable segments in ImageAnnotationEditor)
   const cleanBgDataUrl = outCanvas.toDataURL('image/jpeg', 0.92)
@@ -1466,19 +1441,6 @@ export async function renderCleanBackgroundImage(
   if (!ctx) return dataUrl
 
   ctx.drawImage(img, 0, 0, targetW, targetH)
-  for (const poly of polygons) {
-    if (poly.hull.length < 3) continue
-    ctx.save()
-    ctx.beginPath()
-    ctx.moveTo(poly.hull[0][0], poly.hull[0][1])
-    for (let i = 1; i < poly.hull.length; i++) ctx.lineTo(poly.hull[i][0], poly.hull[i][1])
-    ctx.closePath()
-    ctx.fillStyle = 'rgba(34, 211, 238, 0.08)'
-    ctx.fill()
-    ctx.lineWidth = 2.4
-    ctx.strokeStyle = '#22D3EE'
-    ctx.stroke()
-    ctx.restore()
-  }
+  // Keep clean original Google Earth image without synthetic hull overlays
   return outCanvas.toDataURL('image/jpeg', 0.92)
 }
