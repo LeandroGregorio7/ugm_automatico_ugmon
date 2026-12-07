@@ -298,6 +298,27 @@ const QUEUE_POINT_SYMBOL = new SimpleMarkerSymbol({
   outline: new SimpleLineSymbol({ color: [255, 255, 255, 1], width: 1.8 }),
 })
 
+function buildRefPointGraphic(feature: SimpleGeoJSONFeature, isActive = true): Graphic | null {
+  if (feature.geometry.type === 'Point') return null
+  const refPt = feature.properties?._refPoint
+  if (
+    !Array.isArray(refPt) ||
+    refPt.length < 2 ||
+    typeof refPt[0] !== 'number' ||
+    typeof refPt[1] !== 'number'
+  ) {
+    return null
+  }
+  return new Graphic({
+    geometry: new Point({
+      longitude: refPt[0],
+      latitude: refPt[1],
+      spatialReference: { wkid: 4326 },
+    }),
+    symbol: isActive ? AOI_POINT_SYMBOL : QUEUE_POINT_SYMBOL,
+  })
+}
+
 export async function showFeatureOnArcGISView(
   runtime: UgmMapRuntime,
   feature: SimpleGeoJSONFeature | null
@@ -310,6 +331,8 @@ export async function showFeatureOnArcGISView(
     symbol: geom.type === 'point' ? AOI_POINT_SYMBOL : AOI_POLY_SYMBOL,
   })
   runtime.aoiLayer.add(graphic)
+  const refG = buildRefPointGraphic(feature, true)
+  if (refG) runtime.aoiLayer.add(refG)
   try {
     if (geom.type === 'point') {
       await runtime.view.goTo({ target: geom, zoom: 17 }, { animate: false })
@@ -358,6 +381,8 @@ export async function showQueueOnArcGISView(
         symbol: sym,
       })
     )
+    const refG = buildRefPointGraphic(item.feature, isActive)
+    if (refG) runtime.aoiLayer.add(refG)
 
     // Small UGM badge label above each point/polygon centroid
     const labelPt = new Point({
@@ -1112,6 +1137,8 @@ export async function captureNativeLayerMaps(
         symbol: geom.type === 'point' ? AOI_POINT_SYMBOL : AOI_POLY_SYMBOL,
       })
     )
+    const capRefG = buildRefPointGraphic(item.feature, true)
+    if (capRefG) runtime.aoiLayer.add(capRefG)
     if (geom.type === 'point' || captureZoom === 'current') {
       await view.goTo({ target: centerPt, zoom: effectiveZoom }, { animate: false })
     } else if (geom.extent) {
@@ -1244,6 +1271,8 @@ export async function recaptureSituationMapOnly(
         symbol: geom.type === 'point' ? AOI_POINT_SYMBOL : AOI_POLY_SYMBOL,
       })
     )
+    const capRefG = buildRefPointGraphic(item.feature, true)
+    if (capRefG) runtime.aoiLayer.add(capRefG)
 
     if (zoomOption !== 'current') {
       const centerPt = new Point({

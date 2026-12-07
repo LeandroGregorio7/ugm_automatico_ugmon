@@ -110,8 +110,17 @@ export function computeGeometryMetrics(feature: SimpleGeoJSONFeature): GeometryM
     sx += primaryRing[i][0]
     sy += primaryRing[i][1]
   }
-  const lon = sx / (n || 1)
-  const lat = sy / (n || 1)
+  const refPt = feature.properties?._refPoint
+  const hasRefPt =
+    Array.isArray(refPt) &&
+    refPt.length >= 2 &&
+    typeof refPt[0] === 'number' &&
+    typeof refPt[1] === 'number' &&
+    !Number.isNaN(refPt[0]) &&
+    !Number.isNaN(refPt[1])
+
+  const lon = hasRefPt ? (refPt[0] as number) : sx / (n || 1)
+  const lat = hasRefPt ? (refPt[1] as number) : sy / (n || 1)
 
   return {
     lat,
@@ -259,5 +268,114 @@ export async function parseUploadedGeoFiles(
     }
   }
 
-  return parsed
+  return deduplicateOverlappingPointsAndPolygons(parsed)
+}
+
+function pointInGeoRing(lon: number, lat: number, ring: number[][]): boolean {
+  let inside = false
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const xi = ring[i][0], yi = ring[i][1]
+    const xj = ring[j][0], yj = ring[j][1]
+    const intersect = yi > lat !== yj > lat && lon < ((xj - xi) * (lat - yi)) / (yj - yi + 1e-12) + xi
+    if (intersect) inside = !inside
+  }
+  return inside
+}
+
+function distPointToRingDeg(lon: number, lat: number, ring: number[][]): number {
+  let minD = Infinity
+  for (let i = 0; i < ring.length; i++) {
+    const a = ring[i]
+    const b = ring[(i + 1) % ring.length]
+    const dx = b[0] - a[0]
+    const dy = b[1] - a[1]
+    const lenSq = dx * dx + dy * dy
+    const t = lenSq > 0 ? Math.max(0, Math.min(1, ((lon - a[0]) * dx + (lat - a[1]) * dy) / lenSq)) : 0
+    const d = Math.hypot(lon - (a[0] + t * dx), lat - (a[1] + t * dy))
+    if (d < minD) minD = d
+  }
+  return minD
+}
+
+function pointOverlapsPolygonFeature(lon: number, lat: number, polyFeat: SimpleGeoJSONFeature): boolean {
+  const g = polyFeat.geometry
+  const rings =
+    g.type === 'Polygon'
+      ? [g.coordinates[0]]
+      : g.type === 'MultiPolygon'
+      ? g.coordinates.map((p) => p[0])
+      : []
+  for (const ring of rings) {
+    if (!ring || ring.length < 3) continue
+    if (pointInGeoRing(lon, lat, ring)) return true
+    // Also match points placed right on the polygon boundary (~20m tolerance)
+    if (distPointToRingDeg(lon, lat, ring) <= 0.00018) return true
+  }
+  return false
+}
+
+/**
+ * Pairs overlapping Point + Polygon features (from KML, KMZ, GeoJSON, or SHP) into a SINGLE UGM item:
+ * - Keeps the Polygon as the primary geometry (for spatial interference & croqui area)
+ * - Preserves the overlapping Point as `properties._refPoint` (for exact process reference coordinates & map pin)
+ * - Keeps standalone Points (not overlapping any polygon) as independent Point UGM items.
+ */
+export function deduplicateOverlappingPointsAndPolygons(
+  items: Array<{ feature: SimpleGeoJSONFeature; sourceName: string }>
+): Array<{ feature: SimpleGeoJSONFeature; sourceName: string }> {
+  const polyIndices: number[] = []
+  items.forEach((it, idx) => {
+    if (it.feature.geometry.type === 'Polygon' || it.feature.geometry.type === 'MultiPolygon') {
+      polyIndices.push(idx)
+    }
+  })
+
+  if (polyIndices.length === 0) return items
+
+  // Clone polygon entries so we can safely attach _refPoint & metadata
+  const cloned = items.map((it) => ({
+    ...it,
+    feature: {
+      ...it.feature,
+      properties: { ...(it.feature.properties || {}) },
+    },
+  }))
+
+  const consumedPointIndices = new Set<number>()
+
+  for (let i = 0; i < cloned.length; i++) {
+    const ptItem = cloned[i]
+    if (ptItem.feature.geometry.type !== 'Point') continue
+    const [lon, lat] = ptItem.feature.geometry.coordinates
+
+    const matchPolyIdx = polyIndices.find((pIdx) =>
+      pointOverlapsPolygonFeature(lon, lat, cloned[pIdx].feature)
+    )
+    if (matchPolyIdx === undefined) continue
+
+    const targetPoly = cloned[matchPolyIdx].feature
+    const ptProps = ptItem.feature.properties || {}
+    const polyProps = targetPoly.properties || {}
+
+    // Attach exact reference point coordinates to the polygon
+    if (!targetPoly.properties._refPoint) {
+      targetPoly.properties._refPoint = [lon, lat]
+    }
+
+    // Merge missing metadata from the point (and prefer descriptive address if polygon only has generic "AREA 1")
+    const polyAddr = extractFeatureAddress(polyProps)
+    const ptAddr = extractFeatureAddress(ptProps)
+    for (const [k, v] of Object.entries(ptProps)) {
+      if (polyProps[k] === undefined || polyProps[k] === null || String(polyProps[k]).trim() === '') {
+        polyProps[k] = v
+      }
+    }
+    if (ptAddr && (!polyAddr || /^area\s*\d*$/i.test(polyAddr.trim()) || /^pol[ií]gono/i.test(polyAddr.trim()))) {
+      polyProps.endereco = ptAddr
+    }
+
+    consumedPointIndices.add(i)
+  }
+
+  return cloned.filter((_, idx) => !consumedPointIndices.has(idx))
 }
