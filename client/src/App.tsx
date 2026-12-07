@@ -524,6 +524,114 @@ export default function App() {
     }
   }
 
+  const distributePolygonsToQueue = async (
+    rawPerImg: typeof lastMultiDetectRef.current,
+    summaries: Array<{ polygonIndex: number; cx: number; cy: number; rows: TemporalCountRow[] }>,
+    confThreshold: number
+  ): Promise<number> => {
+    if (rawPerImg.length === 0 || summaries.length < 2 || queue.length < 2) return 0
+
+    // 1. Geographic 1-to-1 alignment: match each UGM (lon, lat) to its physical polygon (cx, cy)
+    const lons = queue.map((q) => q.metrics.lon)
+    const lats = queue.map((q) => q.metrics.lat)
+    const minLon = Math.min(...lons)
+    const maxLon = Math.max(...lons)
+    const minLat = Math.min(...lats)
+    const maxLat = Math.max(...lats)
+    const spanLon = Math.max(1e-6, maxLon - minLon)
+    const spanLat = Math.max(1e-6, maxLat - minLat)
+
+    const pxs = summaries.map((p) => p.cx)
+    const pys = summaries.map((p) => p.cy)
+    const minPx = Math.min(...pxs)
+    const maxPx = Math.max(...pxs)
+    const minPy = Math.min(...pys)
+    const maxPy = Math.max(...pys)
+    const spanPx = Math.max(1e-6, maxPx - minPx)
+    const spanPy = Math.max(1e-6, maxPy - minPy)
+
+    const pairs: Array<{ qIdx: number; pIdx: number; dist: number }> = []
+    queue.forEach((q, qIdx) => {
+      const qx = (q.metrics.lon - minLon) / spanLon
+      const qy = (maxLat - q.metrics.lat) / spanLat
+      summaries.forEach((p, pIdx) => {
+        const px = (p.cx - minPx) / spanPx
+        const py = (p.cy - minPy) / spanPy
+        pairs.push({ qIdx, pIdx, dist: Math.hypot(qx - px, qy - py) })
+      })
+    })
+    pairs.sort((a, b) => a.dist - b.dist)
+
+    const assignedQ = new Map<number, (typeof summaries)[number]>()
+    const usedP = new Set<number>()
+    for (const pair of pairs) {
+      if (assignedQ.has(pair.qIdx) || usedP.has(pair.pIdx)) continue
+      assignedQ.set(pair.qIdx, summaries[pair.pIdx])
+      usedP.add(pair.pIdx)
+    }
+
+    // 2. Render dedicated CROPPED historical images for EACH UGM showing ONLY its own area!
+    const perUgmCropped = new Map<string, UgmQueueItem['histImages']>()
+    for (let qIdx = 0; qIdx < queue.length; qIdx++) {
+      const qItem = queue[qIdx]
+      const polySummary = assignedQ.get(qIdx)
+      if (!polySummary) continue
+      setBusyMessage(
+        `Separando recorte exclusivo para UGM ${qItem.ugmNumber}/${qItem.ugmYear} (Área ${polySummary.polygonIndex})...`
+      )
+      const croppedImgs: UgmQueueItem['histImages'] = []
+      for (const yrEntry of rawPerImg) {
+        const targetPoly = yrEntry.polygons.find((p) => p.index === polySummary.polygonIndex)
+        if (!targetPoly) continue
+        const bInPoly = yrEntry.buildings.filter((b) => b.polygonIndex === polySummary.polygonIndex)
+        const row = polySummary.rows.find((r) => String(r.year) === String(yrEntry.img.year))
+        const croppedBundle = await renderCroppedPolygonBundle(
+          yrEntry.img.dataUrl,
+          yrEntry.img.year,
+          targetPoly,
+          bInPoly,
+          confThreshold,
+          `UGM ${qItem.ugmNumber}/${qItem.ugmYear} (Área ${polySummary.polygonIndex})`,
+          row ? { added: row.added, removed: row.removed } : undefined
+        )
+        croppedImgs.push({
+          year: yrEntry.img.year,
+          dataUrl: croppedBundle.annotatedDataUrl,
+          annotatedDataUrl: croppedBundle.annotatedDataUrl,
+          cleanBgDataUrl: croppedBundle.cleanBgDataUrl,
+          autoBoxes: croppedBundle.autoBoxes,
+          detectedCount: bInPoly.length,
+          label: `UGM_${qItem.ugmNumber}_${yrEntry.img.year}`,
+        })
+      }
+      perUgmCropped.set(qItem.id, croppedImgs)
+    }
+
+    setQueue((prev) =>
+      prev.map((qItem, idx) => {
+        const poly = assignedQ.get(idx)
+        if (!poly) return qItem
+        const cropped = perUgmCropped.get(qItem.id)
+        const lastR = poly.rows[poly.rows.length - 1]
+        const startYr = poly.rows[0]?.year ?? 2018
+        const endYr = lastR?.year ?? 2026
+        const endTotal = lastR?.total ?? 0
+        const dynNote = `Com base na série temporal (${startYr}–${endYr}), foram detectadas ${endTotal} edificações no último ano analisado (${endYr}), observando-se [descrever eventuais adições, remoções ou manutenção da ocupação ao longo do período], permanecendo assim até a data presente.\n`
+        const methodNote =
+          'Com relação à identificação das edificações, informa-se que as detecções automáticas constituem aproximações obtidas por análise espectral/morfológica de imagens de satélite (Google Earth Pro) sem precisão cartográfica, devendo ser confirmadas em vistoria de campo. Dado o lapso temporal entre a última imagem disponível e a data do relatório, é possível haver novas edificações em campo.\n' +
+          'Ressalta-se que as imagens de satélite utilizadas podem conter deslocamentos e/ou imprecisões geolocacionais. Portanto, é recomendável que essas informações sejam complementadas com dados obtidos em vistoria de campo.'
+        return {
+          ...qItem,
+          occupancy: poly.rows,
+          histImages: cropped && cropped.length > 0 ? cropped : qItem.histImages,
+          conclusionText: `${dynNote}${methodNote}`,
+        }
+      })
+    )
+
+    return assignedQ.size
+  }
+
   const handleAutoDetectBuildings = async (overrideConf?: number, overrideMinArea?: number) => {
     const confToUse = typeof overrideConf === 'number' ? overrideConf : detectMinConf
     const areaToUse = typeof overrideMinArea === 'number' ? overrideMinArea : detectMinArea
@@ -635,7 +743,12 @@ export default function App() {
           })
         }
         setMultiPolySummary(summaries)
-        notify(`Detecção concluída em ${maxPolyIdx} polígonos isolados! Você pode distribuir para a fila.`)
+        if (queue.length >= 2) {
+          const assignedCount = await distributePolygonsToQueue(rawPerImg, summaries, confToUse)
+          notify(`Detecção concluída e ${assignedCount} área(s) recortadas automaticamente — 1 para cada UGM da fila!`)
+        } else {
+          notify(`Detecção concluída em ${maxPolyIdx} polígonos isolados!`)
+        }
       } else {
         setMultiPolySummary([])
         notify(`Detecção concluída! ${temporalRows.length} ano(s) quantificados com adições e remoções.`)
@@ -752,7 +865,12 @@ export default function App() {
           })
         }
         setMultiPolySummary(summaries)
-        notify(`SlimSAM concluído em ${maxPolyIdx} polígonos! Você pode distribuir para a fila.`)
+        if (queue.length >= 2) {
+          const assignedCount = await distributePolygonsToQueue(rawPerImg, summaries, detectMinConf)
+          notify(`SlimSAM concluído e ${assignedCount} área(s) recortadas automaticamente — 1 para cada UGM da fila!`)
+        } else {
+          notify(`SlimSAM concluído em ${maxPolyIdx} polígonos!`)
+        }
       } else {
         setMultiPolySummary([])
         notify(`SlimSAM concluído! ${temporalRows.length} ano(s) segmentados com IA.`)
