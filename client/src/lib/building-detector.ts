@@ -126,7 +126,7 @@ function isBorderColorPixel(r: number, g: number, b: number, color: BorderMaskCo
     return r >= 170 && g <= 95 && b <= 95 && r - g >= 85 && r - b >= 85
   }
   if (color === 'cyan') {
-    return g >= 160 && b >= 165 && g - r >= 55 && b - r >= 60 && Math.abs(g - b) <= 40
+    return g >= 145 && b >= 150 && g - r >= 45 && b - r >= 50 && Math.abs(g - b) <= 45
   }
   return false
 }
@@ -191,7 +191,7 @@ export function extractDrawnPolygons(
   }
 
   let dil = new Uint8Array(border)
-  for (let pass = 0; pass < 3; pass++) {
+  for (let pass = 0; pass < 2; pass++) {
     const nxt = new Uint8Array(dil)
     for (let y = 1; y < targetH - 1; y++) {
       const row = y * targetW

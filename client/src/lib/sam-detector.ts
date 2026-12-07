@@ -218,7 +218,8 @@ async function decodeSinglePointMask(
   entry: CachedEmbedding,
   px: number,
   py: number,
-  maxAreaPx: number
+  maxAreaPx: number,
+  preferRoofScale = false
 ): Promise<{
   xs: number[]
   ys: number[]
@@ -257,10 +258,7 @@ async function decodeSinglePointMask(
   const maskData = maskTensor.data as Uint8Array
   const scores = Array.from(outputs.iou_scores.data as Float32Array)
 
-  // Pick the highest-IoU mask whose connected component around (px, py) is a valid object (not the entire background)
-  const order = Array.from({ length: numMasks }, (_, i) => i).sort((a, b) => (scores[b] ?? 0) - (scores[a] ?? 0))
-
-  let best: {
+  const candidatesForPoint: Array<{
     xs: number[]
     ys: number[]
     minX: number
@@ -268,16 +266,32 @@ async function decodeSinglePointMask(
     maxX: number
     maxY: number
     score: number
-  } | null = null
+  }> = []
 
-  for (const ch of order) {
+  for (let ch = 0; ch < numMasks; ch++) {
     const comp = extractConnectedMaskComponent(maskData, ch * planeSize, mw, mh, px, py)
     if (!comp) continue
     const area = comp.xs.length
     if (area < 18 || area > maxAreaPx) continue
-    best = { ...comp, score: Number(scores[ch] ?? 0.75) }
-    break
+    const sc = Number(scores[ch] ?? 0.75)
+    if (preferRoofScale && sc < 0.42) continue
+    candidatesForPoint.push({ ...comp, score: sc })
   }
+
+  if (candidatesForPoint.length === 0) return null
+
+  if (preferRoofScale) {
+    // For overhead roofs: prefer individual building scale (35..1600 px²) over giant neighborhood blocks
+    candidatesForPoint.sort((a, b) => {
+      const aIdeal = a.xs.length >= 35 && a.xs.length <= 1600 ? 0.15 : 0
+      const bIdeal = b.xs.length >= 35 && b.xs.length <= 1600 ? 0.15 : 0
+      return b.score + bIdeal - (a.score + aIdeal)
+    })
+  } else {
+    candidatesForPoint.sort((a, b) => b.score - a.score)
+  }
+
+  const best = candidatesForPoint[0]
 
   return best
 }
@@ -373,8 +387,8 @@ export async function detectBuildingsWithSam(
       const [x0, y0, x1, y1] = poly.bbox
       const bw = Math.max(10, x1 - x0)
       const bh = Math.max(10, y1 - y0)
-      const step = Math.max(14, Math.min(32, Math.round(Math.sqrt((bw * bh) / 28))))
-      const polyMaxArea = Math.min(options.maxAreaPx || 45000, Math.round(poly.areaPx * 0.48))
+      const step = Math.max(12, Math.min(26, Math.round(Math.sqrt((bw * bh) / 36))))
+      const polyMaxArea = Math.min(3800, Math.max(400, Math.round(poly.areaPx * 0.28)))
 
       for (let py = y0 + Math.round(step / 2); py < y1; py += step) {
         for (let px = x0 + Math.round(step / 2); px < x1; px += step) {
@@ -386,7 +400,7 @@ export async function detectBuildingsWithSam(
     }
   } else {
     const step = Math.max(36, Math.round(Math.sqrt((targetW * targetH) / 70)))
-    const imgMaxArea = Math.min(options.maxAreaPx || 45000, Math.round(targetW * targetH * 0.18))
+    const imgMaxArea = 3800
     for (let py = Math.round(targetH * 0.05); py < targetH * 0.94; py += step) {
       for (let px = Math.round(targetW * 0.04); px < targetW * 0.96; px += step) {
         if (!isLikelyNonVegPixel(px, py)) continue
@@ -431,17 +445,20 @@ export async function detectBuildingsWithSam(
     )
     if (alreadyCovered) continue
 
-    const comp = await decodeSinglePointMask(runtime, entry, pt.x, pt.y, pt.maxArea)
+    const comp = await decodeSinglePointMask(runtime, entry, pt.x, pt.y, pt.maxArea, true)
     if (!comp) continue
 
     const area = comp.xs.length
     if (area < minArea) continue
 
-    // Check green vegetation ratio & dominant roof color strictly on the actual segmented pixels
+    // Check vegetation, shadow/asphalt, and internal luminance scatter strictly on the actual segmented pixels
     let greenPx = 0
+    let darkPx = 0
     let sumR = 0
     let sumG = 0
     let sumB = 0
+    let graySum = 0
+    let graySqSum = 0
     for (let k = 0; k < area; k++) {
       const idx4 = (comp.ys[k] * targetW + comp.xs[k]) * 4
       const r = rgba[idx4]
@@ -450,9 +467,17 @@ export async function detectBuildingsWithSam(
       sumR += r
       sumG += g
       sumB += b
+      const luma = 0.299 * r + 0.587 * g + 0.114 * b
+      graySum += luma
+      graySqSum += luma * luma
+      if (luma < 68) darkPx++
       if ((2 * g - r - b) / 255 > 0.05) greenPx++
     }
-    if (greenPx / area > 0.30) continue
+    if (greenPx / area > 0.22) continue
+    if (darkPx / area > 0.28) continue
+    const grayMean = graySum / area
+    const grayStd = Math.sqrt(Math.max(0, graySqSum / area - grayMean * grayMean))
+    if (grayStd > 54) continue // rejects entire street blocks / mixed yards
 
     const avgR = sumR / area
     const avgG = sumG / area
@@ -468,11 +493,19 @@ export async function detectBuildingsWithSam(
     const cx = comp.xs.reduce((a, b) => a + b, 0) / area
     const cy = comp.ys.reduce((a, b) => a + b, 0) / area
 
-    // Confirm centroid is inside the active polygon when border mask is active
+    // Strict polygon containment: >= 78% of segmented pixels MUST lie inside the active polygon (prevents spilling across borders!)
     let polyIdx = pt.polyIdx
     if (polygons.length > 0) {
       const hitPoly = polygons.find((p) => pointInHull(cx, cy, p.hull))
       if (!hitPoly) continue
+      let insidePx = 0
+      const stepCheck = Math.max(1, Math.floor(area / 120))
+      let checkedPx = 0
+      for (let k = 0; k < area; k += stepCheck) {
+        if (pointInHull(comp.xs[k], comp.ys[k], hitPoly.hull)) insidePx++
+        checkedPx++
+      }
+      if (checkedPx > 0 && insidePx / checkedPx < 0.78) continue
       polyIdx = hitPoly.index
     }
 
