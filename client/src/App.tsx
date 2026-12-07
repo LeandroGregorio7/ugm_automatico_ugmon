@@ -1932,7 +1932,16 @@ export default function App() {
                                 </button>
                               </div>
                               <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                                {multiPolySummary.map((mp) => {
+                                {[...multiPolySummary]
+                                  .sort((a, b) => {
+                                    const qa = queue.findIndex((q) => q.id === polyUgmMap[a.polygonIndex])
+                                    const qb = queue.findIndex((q) => q.id === polyUgmMap[b.polygonIndex])
+                                    if (qa !== -1 && qb !== -1) return qa - qb
+                                    if (qa !== -1) return -1
+                                    if (qb !== -1) return 1
+                                    return a.polygonIndex - b.polygonIndex
+                                  })
+                                  .map((mp) => {
                                   const last = mp.rows[mp.rows.length - 1]
                                   const mappedId = polyUgmMap[mp.polygonIndex] || ''
                                   return (
