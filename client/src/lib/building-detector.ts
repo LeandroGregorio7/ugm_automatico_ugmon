@@ -126,7 +126,7 @@ function isBorderColorPixel(r: number, g: number, b: number, color: BorderMaskCo
     return r >= 170 && g <= 95 && b <= 95 && r - g >= 85 && r - b >= 85
   }
   if (color === 'cyan') {
-    return g >= 145 && b >= 150 && g - r >= 45 && b - r >= 50 && Math.abs(g - b) <= 45
+    return g >= 115 && b >= 120 && g - r >= 40 && b - r >= 45 && Math.abs(g - b) <= 50
   }
   return false
 }
