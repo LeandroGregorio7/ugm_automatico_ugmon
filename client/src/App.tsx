@@ -575,44 +575,65 @@ export default function App() {
 
     const qNorm = normCloud(queue.map((q) => [q.metrics.lon * cosLat, -q.metrics.lat]))
     const aspect = 1.6
-    const pNorm = normCloud(summaries.map((p) => [p.cx * aspect, p.cy]))
 
-    let bestCost = Infinity
-    let bestPairs: Array<{ qIdx: number; pIdx: number }> = []
+    const solveProcrustes = (subset: typeof summaries) => {
+      const pNorm = normCloud(subset.map((p) => [p.cx * aspect, p.cy]))
+      let bestCost = Infinity
+      let bestPairs: Array<{ qIdx: number; polyIndex: number }> = []
 
-    for (let deg = -60; deg <= 60; deg += 3) {
-      const rad = (deg * Math.PI) / 180
-      const ca = Math.cos(rad)
-      const sa = Math.sin(rad)
-      const rotP = pNorm.map(([x, y]): [number, number] => [x * ca - y * sa, x * sa + y * ca])
+      for (let deg = -60; deg <= 60; deg += 3) {
+        const rad = (deg * Math.PI) / 180
+        const ca = Math.cos(rad)
+        const sa = Math.sin(rad)
+        const rotP = pNorm.map(([x, y]): [number, number] => [x * ca - y * sa, x * sa + y * ca])
 
-      const pairs: Array<{ qIdx: number; pIdx: number; dist: number }> = []
-      qNorm.forEach(([qx, qy], qIdx) => {
-        rotP.forEach(([px, py], pIdx) => {
-          pairs.push({ qIdx, pIdx, dist: Math.hypot(qx - px, qy - py) })
+        const pairs: Array<{ qIdx: number; sIdx: number; dist: number }> = []
+        qNorm.forEach(([qx, qy], qIdx) => {
+          rotP.forEach(([px, py], sIdx) => {
+            pairs.push({ qIdx, sIdx, dist: Math.hypot(qx - px, qy - py) })
+          })
         })
-      })
-      pairs.sort((a, b) => a.dist - b.dist)
+        pairs.sort((a, b) => a.dist - b.dist)
 
-      const usedQ = new Set<number>()
-      const usedP = new Set<number>()
-      const assigned: Array<{ qIdx: number; pIdx: number }> = []
-      let cost = 0
-      for (const pair of pairs) {
-        if (usedQ.has(pair.qIdx) || usedP.has(pair.pIdx)) continue
-        usedQ.add(pair.qIdx)
-        usedP.add(pair.pIdx)
-        assigned.push({ qIdx: pair.qIdx, pIdx: pair.pIdx })
-        cost += pair.dist
+        const usedQ = new Set<number>()
+        const usedS = new Set<number>()
+        const assigned: Array<{ qIdx: number; polyIndex: number }> = []
+        let cost = 0
+        for (const pair of pairs) {
+          if (usedQ.has(pair.qIdx) || usedS.has(pair.sIdx)) continue
+          usedQ.add(pair.qIdx)
+          usedS.add(pair.sIdx)
+          assigned.push({ qIdx: pair.qIdx, polyIndex: subset[pair.sIdx].polygonIndex })
+          cost += pair.dist
+        }
+        if (cost < bestCost) {
+          bestCost = cost
+          bestPairs = assigned
+        }
       }
-      if (cost < bestCost) {
-        bestCost = cost
-        bestPairs = assigned
-      }
+      return { bestCost, bestPairs }
     }
 
-    for (const { qIdx, pIdx } of bestPairs) {
-      mapping[summaries[pIdx].polygonIndex] = queue[qIdx].id
+    // If print has extra cyan outlier objects (e.g. 11 or 12 polygons for 10 UGMs),
+    // iteratively drop the outlier whose removal minimizes Procrustes RMS error!
+    let working = [...summaries]
+    while (working.length > queue.length && working.length <= queue.length + 5) {
+      let bestDropIdx = 0
+      let bestSubCost = Infinity
+      for (let dropIdx = 0; dropIdx < working.length; dropIdx++) {
+        const sub = working.filter((_, i) => i !== dropIdx)
+        const res = solveProcrustes(sub)
+        if (res.bestCost < bestSubCost) {
+          bestSubCost = res.bestCost
+          bestDropIdx = dropIdx
+        }
+      }
+      working = working.filter((_, i) => i !== bestDropIdx)
+    }
+
+    const finalRes = solveProcrustes(working)
+    for (const { qIdx, polyIndex } of finalRes.bestPairs) {
+      mapping[polyIndex] = queue[qIdx].id
     }
     return mapping
   }
