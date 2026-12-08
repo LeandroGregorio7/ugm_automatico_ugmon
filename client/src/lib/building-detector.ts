@@ -81,8 +81,8 @@ export interface ConfidenceProfileAnalysis {
 
 export const DEFAULT_DETECTION_OPTIONS: DetectionOptions = {
   minConfidence: 0.56,
-  minAreaPx: 32,
-  maxAreaPx: 28000,
+  minAreaPx: 80,
+  maxAreaPx: 160000,
   minRectangularity: 0.44,
   minEdgeContrast: 0.16,
   enabledColors: { branco: true, cinza: true, laranja: true },
@@ -396,21 +396,27 @@ function scoreRoofPixel(
   const [h, s, v] = rgbToHsv(r, g, b)
   const exg = (2 * g - r - b) / 255
 
-  // Strong vegetation & deep shadow rejection
-  if (exg > 0.08 || (h >= 58 && h <= 168 && s > 0.19)) return { score: 0, roofType: null }
-  if (v < 0.27) return { score: 0, roofType: null }
+  // Strict vegetation rejection (eliminates sunlit light-green grass/weeds from passing as white/gray!)
+  if (
+    exg > 0.035 ||
+    (g > r + 5 && g > b + 6) ||
+    (h >= 50 && h <= 172 && s > 0.13)
+  ) {
+    return { score: 0, roofType: null }
+  }
+  if (v < 0.26) return { score: 0, roofType: null }
   // Reject dull brownish/yellowish bare Cerrado soil
-  if (h >= 29 && h <= 56 && s > 0.22 && v < 0.65) return { score: 0, roofType: null }
+  if (h >= 29 && h <= 56 && s > 0.20 && v < 0.68) return { score: 0, roofType: null }
 
-  // 1. TELHADO BRANCO / METÁLICO (high brightness, low saturation)
-  if (v >= 0.66 && s <= 0.20) {
-    return { score: Math.min(1, 0.76 + (v - 0.66) * 0.7), roofType: 'branco' }
+  // 1. TELHADO BRANCO / METÁLICO (strictly neutral bright surface — never light-green grass!)
+  if (v >= 0.68 && s <= 0.16 && exg <= 0.015 && g <= r + 4) {
+    return { score: Math.min(1, 0.74 + (v - 0.68) * 0.75), roofType: 'branco' }
   }
 
-  // 2. TELHADO CINZA / FIBROCIMENTO / LAJE / GALPÃO (neutral gray including weathered roofs)
+  // 2. TELHADO CINZA / FIBROCIMENTO / LAJE / GALPÃO (neutral gray including large weathered roofs)
   const maxChannelDiff = Math.max(Math.abs(r - g), Math.abs(g - b), Math.abs(r - b))
-  if (v >= 0.29 && v <= 0.84 && s <= 0.21 && maxChannelDiff <= 36 && exg <= 0.05) {
-    return { score: Math.min(1, 0.62 + (0.18 - s) * 1.15), roofType: 'cinza' }
+  if (v >= 0.28 && v <= 0.85 && s <= 0.20 && maxChannelDiff <= 36 && exg <= 0.025 && g <= r + 5) {
+    return { score: Math.min(1, 0.64 + (0.18 - s) * 1.15), roofType: 'cinza' }
   }
 
   // 3. TELHADO LARANJA / CERÂMICA / TERRACOTA
@@ -855,24 +861,32 @@ async function extractBuildingCandidates(
     const effectiveMinRect = area >= 200 ? Math.max(0.30, minRectangularity - 0.16) : minRectangularity
     if (rectangularity < effectiveMinRect || aspect > 4.2) continue
 
-    // User-controlled Perimeter Edge Contrast (Sobel) (large roofs have slightly lower avg edge due to long perimeter)
+    // User-controlled Perimeter Edge Contrast (Sobel): zoomed large roofs have softer 2-3px edges than 1px dots!
     const avgBoundaryEdge = boundaryEdgeSum / Math.max(1, boundaryCount)
-    const effectiveMinEdge = area >= 200 ? Math.max(0.08, minEdgeContrast * 0.75) : minEdgeContrast
+    const effectiveMinEdge =
+      area >= 600
+        ? Math.max(0.045, minEdgeContrast * 0.45)
+        : area >= 200
+        ? Math.max(0.065, minEdgeContrast * 0.65)
+        : minEdgeContrast
     if (avgBoundaryEdge < effectiveMinEdge) continue
 
-    // Reject sparse grass clearings strictly on the ACTUAL component pixels (never axis-aligned corners!)
+    // Reject light-green grass / weeds strictly on the ACTUAL component pixels
     let greenPixels = 0
     for (let k = 0; k < area; k++) {
       const bp = (ys[k] * targetW + xs[k]) * 4
-      const exgPx = (2 * data[bp + 1] - data[bp] - data[bp + 2]) / 255
-      if (exgPx > 0.05) greenPixels++
+      const pr = data[bp]
+      const pg = data[bp + 1]
+      const pb = data[bp + 2]
+      const exgPx = (2 * pg - pr - pb) / 255
+      if (exgPx > 0.03 || (pg > pr + 5 && pg > pb + 6)) greenPixels++
     }
-    if (greenPixels / area > 0.22) continue
+    if (greenPixels / area > 0.16) continue
 
     const grayMean = graySum / area
     const grayStd = Math.sqrt(Math.max(0, graySqSum / area - grayMean * grayMean))
-    // High interior luminance scatter = trash pile / mixed rubble
-    const uniformityBonus = Math.max(0, Math.min(1, 1 - (grayStd - 18) / 48))
+    // Large tiled/corrugated roofs naturally have moderate texture; penalize only chaotic rubble (>42)
+    const uniformityBonus = Math.max(0, Math.min(1, 1 - Math.max(0, grayStd - 26) / 52))
 
     // Polygon mask containment + polygon-relative normalized coordinates
     let polyIdx: number | undefined
@@ -889,12 +903,17 @@ async function extractBuildingCandidates(
     }
 
     const avgSpectral = scoreSum / area
-    const rectScore = Math.min(1, (rectangularity - 0.35) / 0.50)
-    const edgeScore = Math.min(1, avgBoundaryEdge * 2.2)
+    const rectScore = Math.min(1, Math.max(0, (rectangularity - 0.30) / 0.52))
+    const edgeScore = Math.min(1, avgBoundaryEdge * (area >= 250 ? 3.2 : 2.0))
+    // Reward genuine architectural roof scale over tiny bright 20px² specks
+    const sizeScore = Math.min(1, Math.log10(Math.max(10, area) / 10) / 2.2)
 
     const confidence = Math.min(
       0.98,
-      Math.max(0.40, 0.36 * avgSpectral + 0.30 * rectScore + 0.22 * edgeScore + 0.12 * uniformityBonus)
+      Math.max(
+        0.40,
+        0.30 * avgSpectral + 0.28 * rectScore + 0.18 * edgeScore + 0.10 * uniformityBonus + 0.14 * sizeScore
+      )
     )
 
     const roofType: 'branco' | 'cinza' | 'laranja' =
@@ -982,7 +1001,7 @@ export async function analyzeConfidenceProfile(
     }
   }
 
-  const areaSteps = [8, 12, 16, 22, 32, 48]
+  const areaSteps = [32, 80, 160, 320, 600, 1000]
   const areaDistribution: AreaPreviewPoint[] = areaSteps.map((minArea) => ({
     minAreaPx: minArea,
     ...calcStats(
