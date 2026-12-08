@@ -789,9 +789,10 @@ export default function App() {
         occupancy: temporalRows.length > 0 ? temporalRows : it.occupancy,
         conclusionText: `${dynamicNote}${methodNote}`,
       }))
-      lastMultiDetectRef.current = rawPerImg
+      const isAlreadyCroppedPerUgm = sortedImgs.every((im) => im.label.startsWith('UGM_'))
       const maxPolyIdx = Math.max(0, ...rawPerImg.flatMap((e) => e.polygons.map((p) => p.index)))
-      if (maxPolyIdx >= 2) {
+      if (!isAlreadyCroppedPerUgm && maxPolyIdx >= 2) {
+        lastMultiDetectRef.current = rawPerImg
         const summaries: Array<{ polygonIndex: number; cx: number; cy: number; rows: TemporalCountRow[] }> = []
         for (let pIdx = 1; pIdx <= maxPolyIdx; pIdx++) {
           const yearlyForPoly = rawPerImg
@@ -1735,7 +1736,7 @@ export default function App() {
                                       key={pt.threshold}
                                       onClick={() => {
                                         setDetectMinConf(pt.threshold)
-                                        void handleAutoDetectBuildings(pt.threshold)
+                                        notify(`Confiança mínima ajustada para ≥${pt.threshold.toFixed(2)}. Clique em "Detectar Edificações" quando quiser aplicar.`)
                                       }}
                                       className={`rounded px-1 py-1 text-center border transition text-[10px] ${
                                         isActive
@@ -1765,7 +1766,7 @@ export default function App() {
                                         key={ap.minAreaPx}
                                         onClick={() => {
                                           setDetectMinArea(ap.minAreaPx)
-                                          void handleAutoDetectBuildings(detectMinConf, ap.minAreaPx)
+                                          notify(`Tamanho mínimo ajustado para ≥${ap.minAreaPx} px². Clique em "Detectar Edificações" quando quiser aplicar.`)
                                         }}
                                         className={`rounded px-1 py-1 text-center border transition text-[10px] ${
                                           isActiveArea
@@ -1784,7 +1785,7 @@ export default function App() {
                                 </div>
                               </div>
                               <div className="text-[10px] text-slate-500">
-                                Verde = recomendado. Clique em qualquer corte de confiança ou tamanho de pixel para recalcular, ou clique em qualquer miniatura para abrir a lupa de conferência.
+                                Verde = recomendado. Clique em qualquer corte para ajustar os controles sem alterar a distribuição; depois clique em Detectar Edificações se quiser recalcular.
                               </div>
                             </div>
                           )}
