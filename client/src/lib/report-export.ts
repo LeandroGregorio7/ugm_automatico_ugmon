@@ -215,13 +215,14 @@ export async function buildDocxBlob(item: UgmQueueItem, logoUrl: string): Promis
     return `<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${cx}" cy="${cy}"/><wp:docPr id="${id}" name="Pic${id}"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="${id}" name="img${id}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="${rId}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>`
   }
 
-  const p = (text: string | number, opts?: { bold?: boolean; size?: number; center?: boolean; color?: string; spaceAfter?: number }) => {
+  const p = (text: string | number, opts?: { bold?: boolean; size?: number; center?: boolean; color?: string; spaceAfter?: number; fill?: string }) => {
     const bold = opts?.bold ? '<w:b/>' : ''
     const size = opts?.size ?? 17
     const color = opts?.color ? `<w:color w:val="${opts.color}"/>` : ''
     const jc = opts?.center ? '<w:jc w:val="center"/>' : ''
-    const sp = `<w:spacing w:before="0" w:after="${opts?.spaceAfter ?? 40}"/>`
-    return `<w:p><w:pPr>${jc}${sp}</w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>${bold}${color}<w:sz w:val="${size}"/></w:rPr><w:t xml:space="preserve">${xmlEsc(text)}</w:t></w:r></w:p>`
+    const shd = opts?.fill ? `<w:shd w:val="clear" w:fill="${opts.fill}"/>` : ''
+    const sp = `<w:spacing w:before="${opts?.fill ? 20 : 0}" w:after="${opts?.spaceAfter ?? 40}"/>`
+    return `<w:p><w:pPr>${jc}${shd}${sp}</w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>${bold}${color}<w:sz w:val="${size}"/></w:rPr><w:t xml:space="preserve">${xmlEsc(text)}</w:t></w:r></w:p>`
   }
 
   const tblBorders = `<w:tblBorders><w:top w:val="single" w:sz="6" w:color="0F172A"/><w:left w:val="single" w:sz="6" w:color="0F172A"/><w:bottom w:val="single" w:sz="6" w:color="0F172A"/><w:right w:val="single" w:sz="6" w:color="0F172A"/><w:insideH w:val="single" w:sz="4" w:color="0F172A"/><w:insideV w:val="single" w:sz="4" w:color="0F172A"/></w:tblBorders>`
@@ -268,28 +269,28 @@ export async function buildDocxBlob(item: UgmQueueItem, logoUrl: string): Promis
       </w:tr>
       <w:tr>
         <w:tc>
-          <w:tcPr><w:gridSpan w:val="2"/><w:shd w:val="clear" w:fill="E8F1F8"/></w:tcPr>
+          <w:tcPr><w:gridSpan w:val="2"/><w:shd w:val="clear" w:fill="BDD7EE"/></w:tcPr>
           ${p(`Endereço: ${item.address}`, { bold: true, size: 18, spaceAfter: 0 })}
         </w:tc>
       </w:tr>
       <w:tr>
         <w:tc>
           <w:tcPr><w:tcW w:w="9050" w:type="dxa"/></w:tcPr>
-          ${p('MAPA 1: SITUAÇÃO', { bold: true, size: 18, color: '0F3D5E', spaceAfter: 40 })}
+          ${p(' MAPA 1: SITUAÇÃO', { bold: true, size: 18, color: '0F172A', spaceAfter: 40, fill: 'BDD7EE' })}
           <w:p><w:pPr><w:jc w:val="center"/><w:spacing w:before="0" w:after="60"/></w:pPr>${imgRun(sitRid, 5400000, 3400000)}</w:p>
           ${p(`Área de Monitoramento: ${item.metrics.areaHa > 0 ? item.metrics.areaHa.toFixed(2).replace('.', ',') + ' ha' : 'Ponto'}`, { bold: true, size: 16, spaceAfter: 20 })}
           ${p(`Coordenadas: ${item.metrics.coordsText}`, { size: 16, spaceAfter: 0 })}
         </w:tc>
         <w:tc>
           <w:tcPr><w:tcW w:w="6550" w:type="dxa"/></w:tcPr>
-          ${p('SITUAÇÃO FUNDIÁRIA:', { bold: true, size: 16, color: '0F3D5E', spaceAfter: 20 })}
+          ${p(' SITUAÇÃO FUNDIÁRIA:', { bold: true, size: 16, color: '0F172A', spaceAfter: 25, fill: 'BDD7EE' })}
           ${(fundList.length ? fundList : [{ findingText: 'Sem interferência selecionada.' }]).map((i) => p(`• ${i.findingText}`, { size: 15, spaceAfter: 20 })).join('')}
-          ${p('SITUAÇÃO URBANÍSTICA:', { bold: true, size: 16, color: '0F3D5E', spaceAfter: 20 })}
+          ${p(' SITUAÇÃO URBANÍSTICA:', { bold: true, size: 16, color: '0F172A', spaceAfter: 25, fill: 'BDD7EE' })}
           ${(urbList.length ? urbList : [{ findingText: 'Sem interferência selecionada.' }]).map((i) => p(`• ${i.findingText}`, { size: 15, spaceAfter: 20 })).join('')}
-          ${p('SITUAÇÃO AMBIENTAL:', { bold: true, size: 16, color: '0F3D5E', spaceAfter: 20 })}
+          ${p(' SITUAÇÃO AMBIENTAL:', { bold: true, size: 16, color: '0F172A', spaceAfter: 25, fill: 'BDD7EE' })}
           ${(ambList.length ? ambList : [{ findingText: 'Sem interferência selecionada.' }]).map((i) => p(`• ${i.findingText}`, { size: 15, spaceAfter: 20 })).join('')}
-          ${otherList.length ? p('OUTRAS CAMADAS:', { bold: true, size: 16, color: '0F3D5E', spaceAfter: 20 }) + otherList.map((i) => p(`• ${i.findingText}`, { size: 15, spaceAfter: 20 })).join('') : ''}
-          ${p('PERFIL DA OCUPAÇÃO (Google Earth Pro):', { bold: true, size: 16, color: '0F3D5E', spaceAfter: 25 })}
+          ${otherList.length ? p(' OUTRAS CAMADAS:', { bold: true, size: 16, color: '0F172A', spaceAfter: 25, fill: 'BDD7EE' }) + otherList.map((i) => p(`• ${i.findingText}`, { size: 15, spaceAfter: 20 })).join('') : ''}
+          ${p(' PERFIL DA OCUPAÇÃO (Google Earth Pro):', { bold: true, size: 16, color: '0F172A', spaceAfter: 30, fill: 'BDD7EE' })}
           <w:tbl>
             <w:tblPr><w:tblW w:w="6300" w:type="dxa"/>${tblBorders}</w:tblPr>
             <w:tr>
@@ -355,18 +356,18 @@ export async function buildDocxBlob(item: UgmQueueItem, logoUrl: string): Promis
     <w:tbl>
       <w:tblPr><w:tblW w:w="15200" w:type="dxa"/>${tblBorders}${cellMar}</w:tblPr>
       <w:tr>
-        <w:tc><w:tcPr><w:tcW w:w="3200" w:type="dxa"/><w:shd w:val="clear" w:fill="E8F1F8"/></w:tcPr>${p('Situação Fundiária', { bold: true, size: 16, color: '0F3D5E', spaceAfter: 0 })}</w:tc>
+        <w:tc><w:tcPr><w:tcW w:w="3200" w:type="dxa"/><w:shd w:val="clear" w:fill="BDD7EE"/></w:tcPr>${p('Situação Fundiária', { bold: true, size: 16, color: '0F3D5E', spaceAfter: 0 })}</w:tc>
         <w:tc><w:tcPr><w:tcW w:w="12000" w:type="dxa"/></w:tcPr>${(fundList.length ? fundList : [{ findingText: 'Sem interferência selecionada.' }]).map((i) => p(`• ${i.findingText}`, { size: 15, spaceAfter: 15 })).join('')}</w:tc>
       </w:tr>
       <w:tr>
-        <w:tc><w:tcPr><w:tcW w:w="3200" w:type="dxa"/><w:shd w:val="clear" w:fill="E8F1F8"/></w:tcPr>${p('Situação Urbanística', { bold: true, size: 16, color: '0F3D5E', spaceAfter: 0 })}</w:tc>
+        <w:tc><w:tcPr><w:tcW w:w="3200" w:type="dxa"/><w:shd w:val="clear" w:fill="BDD7EE"/></w:tcPr>${p('Situação Urbanística', { bold: true, size: 16, color: '0F3D5E', spaceAfter: 0 })}</w:tc>
         <w:tc><w:tcPr><w:tcW w:w="12000" w:type="dxa"/></w:tcPr>${(urbList.length ? urbList : [{ findingText: 'Sem interferência selecionada.' }]).map((i) => p(`• ${i.findingText}`, { size: 15, spaceAfter: 15 })).join('')}</w:tc>
       </w:tr>
       <w:tr>
-        <w:tc><w:tcPr><w:tcW w:w="3200" w:type="dxa"/><w:shd w:val="clear" w:fill="E8F1F8"/></w:tcPr>${p('Situação Ambiental', { bold: true, size: 16, color: '0F3D5E', spaceAfter: 0 })}</w:tc>
+        <w:tc><w:tcPr><w:tcW w:w="3200" w:type="dxa"/><w:shd w:val="clear" w:fill="BDD7EE"/></w:tcPr>${p('Situação Ambiental', { bold: true, size: 16, color: '0F3D5E', spaceAfter: 0 })}</w:tc>
         <w:tc><w:tcPr><w:tcW w:w="12000" w:type="dxa"/></w:tcPr>${(ambList.length ? ambList : [{ findingText: 'Sem interferência selecionada.' }]).map((i) => p(`• ${i.findingText}`, { size: 15, spaceAfter: 15 })).join('')}</w:tc>
       </w:tr>
-      ${otherList.length ? `<w:tr><w:tc><w:tcPr><w:tcW w:w="3200" w:type="dxa"/><w:shd w:val="clear" w:fill="E8F1F8"/></w:tcPr>${p('Outras Camadas', { bold: true, size: 16, color: '0F3D5E', spaceAfter: 0 })}</w:tc><w:tc><w:tcPr><w:tcW w:w="12000" w:type="dxa"/></w:tcPr>${otherList.map((i) => p(`• ${i.findingText}`, { size: 15, spaceAfter: 15 })).join('')}</w:tc></w:tr>` : ''}
+      ${otherList.length ? `<w:tr><w:tc><w:tcPr><w:tcW w:w="3200" w:type="dxa"/><w:shd w:val="clear" w:fill="BDD7EE"/></w:tcPr>${p('Outras Camadas', { bold: true, size: 16, color: '0F3D5E', spaceAfter: 0 })}</w:tc><w:tc><w:tcPr><w:tcW w:w="12000" w:type="dxa"/></w:tcPr>${otherList.map((i) => p(`• ${i.findingText}`, { size: 15, spaceAfter: 15 })).join('')}</w:tc></w:tr>` : ''}
     </w:tbl>
   `
 
@@ -489,9 +490,12 @@ export async function buildPdfBlob(item: UgmQueueItem, logoUrl: string): Promise
   const splitX = m + (pageW - 2 * m) * 0.58
   doc.line(splitX, m + 25, splitX, pageH - m - 4)
 
+  doc.setFillColor(189, 215, 238)
+  doc.rect(m + 1.5, m + 26.5, splitX - m - 3, 6, 'F')
   doc.setFont('helvetica', 'bold')
   doc.setFontSize(9.5)
-  doc.text('MAPA 1: SITUAÇÃO', m + 3, m + 31)
+  doc.setTextColor(15, 23, 42)
+  doc.text('MAPA 1: SITUAÇÃO', m + 3, m + 30.8)
 
   if (item.situationMapDataUrl) {
     try {
@@ -521,11 +525,13 @@ export async function buildPdfBlob(item: UgmQueueItem, logoUrl: string): Promise
   ]
 
   for (const sec of sections) {
+    doc.setFillColor(189, 215, 238)
+    doc.rect(splitX + 2, ry - 3.6, rightW + 2, 5.2, 'F')
     doc.setFont('helvetica', 'bold')
     doc.setFontSize(8.5)
-    doc.setTextColor(15, 61, 94)
-    doc.text(sec.title, splitX + 3, ry)
-    ry += 4.2
+    doc.setTextColor(15, 23, 42)
+    doc.text(sec.title, splitX + 3.5, ry)
+    ry += 4.8
     doc.setFont('helvetica', 'normal')
     doc.setFontSize(7.8)
     doc.setTextColor(15, 23, 42)
@@ -540,11 +546,13 @@ export async function buildPdfBlob(item: UgmQueueItem, logoUrl: string): Promise
   }
 
   if (item.occupancy.length > 0 && ry < pageH - 36) {
+    doc.setFillColor(189, 215, 238)
+    doc.rect(splitX + 2, ry - 3.5, rightW + 2, 5.0, 'F')
     doc.setFont('helvetica', 'bold')
     doc.setFontSize(8)
-    doc.setTextColor(15, 61, 94)
-    doc.text('PERFIL DA OCUPAÇÃO (Google Earth Pro):', splitX + 3, ry)
-    ry += 3.5
+    doc.setTextColor(15, 23, 42)
+    doc.text('PERFIL DA OCUPAÇÃO (Google Earth Pro):', splitX + 3.5, ry)
+    ry += 4.2
     const cols = [20, 28, 30, 26]
     const headers = ['Ano', 'Novas', 'Remov.', 'Total']
     doc.setFillColor(0, 137, 123)
@@ -651,7 +659,7 @@ export async function buildPdfBlob(item: UgmQueueItem, logoUrl: string): Promise
     const txt = sec.list.length > 0 ? sec.list.map((i) => `• ${i.findingText}`).join('  ') : '• Sem interferência selecionada.'
     const lines = doc.splitTextToSize(txt, sumW - col1W - 4)
     const rowH = Math.max(7, lines.length * 3.4 + 3)
-    doc.setFillColor(232, 241, 248)
+    doc.setFillColor(189, 215, 238)
     doc.rect(m + 4, oy, col1W, rowH, 'FD')
     doc.rect(m + 4 + col1W, oy, sumW - col1W, rowH)
     doc.setFont('helvetica', 'bold')
@@ -837,6 +845,9 @@ export async function buildAllReportPngPages(
     ctx.stroke()
 
     ctx.font = 'bold 22px Arial, sans-serif'
+    ctx.fillStyle = '#BDD7EE'
+    ctx.fillRect(m + 8, m + headerH + 14, splitX - m - 16, 34)
+    ctx.fillStyle = '#0F172A'
     ctx.fillText('MAPA 1: SITUAÇÃO', m + 18, m + headerH + 38)
 
     const mapImg = await loadHtmlImage(item.situationMapDataUrl)

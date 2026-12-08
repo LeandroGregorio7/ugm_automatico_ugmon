@@ -24,6 +24,7 @@ import * as print from '@arcgis/core/rest/print'
 import OAuthInfo from '@arcgis/core/identity/OAuthInfo'
 import esriId from '@arcgis/core/identity/IdentityManager'
 import * as reactiveUtils from '@arcgis/core/core/reactiveUtils'
+import * as geometryEngine from '@arcgis/core/geometry/geometryEngine'
 import {
   sortInterferencesOfficial,
   type InterferenceGroup,
@@ -712,9 +713,44 @@ export async function runSpatialInterference(
         query.geometry = geom
         query.spatialRelationship = 'intersects'
         query.outFields = ['*']
-        query.returnGeometry = false
+        query.returnGeometry = geom.type === 'polygon'
+        if (geom.type === 'polygon') query.outSpatialReference = geom.spatialReference
         const res = await item.layer.queryFeatures(query)
         if (res.features.length > 0) {
+          // Minimum overlap rule (>= 15%) for polygon UGMs: ignore layers that barely graze a corner (e.g. ARIS edge touch)
+          if (geom.type === 'polygon') {
+            try {
+              const ugmArea = Math.abs(geometryEngine.geodesicArea(geom, 'square-meters'))
+              const polyFeats = res.features
+                .map((f) => f.geometry)
+                .filter((g): g is Polygon => Boolean(g && g.type === 'polygon'))
+              if (ugmArea > 1 && polyFeats.length > 0) {
+                const ugmSr = geom.spatialReference
+                let maxOverlapArea = 0
+                for (const pf of polyFeats) {
+                  // Only compute intersection when spatial references match (both WGS84 or same WKID)
+                  if (pf.spatialReference && ugmSr && pf.spatialReference.wkid === ugmSr.wkid) {
+                    const inter = geometryEngine.intersect(geom, pf)
+                    if (inter && inter.type === 'polygon') {
+                      const a = Math.abs(geometryEngine.geodesicArea(inter as Polygon, 'square-meters'))
+                      if (a > maxOverlapArea) maxOverlapArea = a
+                    }
+                  } else {
+                    // Different SR (e.g. WebMercator 3857 vs 4326): keep feature safely
+                    maxOverlapArea = ugmArea
+                    break
+                  }
+                }
+                const ratio = maxOverlapArea / ugmArea
+                if (ratio < 0.15) {
+                  onLog?.(`Ignorada por sobreposição residual (${(ratio * 100).toFixed(1)}% < 15%): ${item.title}`)
+                  return
+                }
+              }
+            } catch {
+              // If geometryEngine throws on exotic SR, keep feature safely
+            }
+          }
           const firstAttrs = (res.features[0].attributes || {}) as Record<string, unknown>
           const { legendColor, legendOutlineColor, legendLabel, legendItems } = resolveLegendFromRenderer(item.layer, firstAttrs)
           const isJudicial = item.title.toLowerCase().includes('judicial') || item.title.toLowerCase().includes('judiciais')
@@ -1180,9 +1216,50 @@ export async function captureNativeLayerMaps(
         target.layer.visible = true
 
         onProgress?.(`UGM ${item.ugmNumber} • Mapa ${idx + 2}/${orderedSelected.length + 1}: ${inf.layerName}...`)
+        let judicialGraphic: Graphic | null = null
+        const prevCenter = view.center ? view.center.clone() : null
+        const prevZoomVal = view.zoom
+
+        if (inf.isJudicial) {
+          try {
+            const jq = target.layer.createQuery()
+            jq.geometry = geom
+            jq.spatialRelationship = 'intersects'
+            jq.returnGeometry = true
+            jq.outFields = []
+            const jRes = await target.layer.queryFeatures(jq)
+            const jGeom = jRes.features[0]?.geometry
+            if (jGeom && jGeom.extent) {
+              judicialGraphic = new Graphic({
+                geometry: jGeom,
+                symbol: new SimpleFillSymbol({
+                  color: [34, 211, 238, 0.06],
+                  outline: { color: [34, 211, 238, 1], width: 2.8 },
+                }),
+              })
+              runtime.aoiLayer.add(judicialGraphic)
+              const targetExt = geom.extent ? jGeom.extent.union(geom.extent) : jGeom.extent
+              await view.goTo(targetExt.expand(1.25), { animate: false })
+            }
+          } catch {
+            // fallback to normal framing if judicial geometry fails
+          }
+        }
+
         await waitForLayerRender(view, target.layer)
         const shot = await view.takeScreenshot({ format: 'jpg', quality: 86, width: 1080, height: 660 })
         layerImages[inf.id] = await compositeLegendCard(shot.dataUrl, inf)
+
+        if (judicialGraphic) {
+          runtime.aoiLayer.remove(judicialGraphic)
+          if (prevCenter) {
+            try {
+              await view.goTo({ target: prevCenter, zoom: prevZoomVal }, { animate: false })
+            } catch {
+              // ignore
+            }
+          }
+        }
         await new Promise((r) => setTimeout(r, 180))
       } catch (err) {
         onLog?.(`Aviso: falha ao capturar "${inf.layerName}" no UGM ${item.ugmNumber}: ${err instanceof Error ? err.message : String(err)}`)
@@ -1288,6 +1365,72 @@ export async function recaptureSituationMapOnly(
       ? await compositeOverviewInset(sitShot.dataUrl, item.overviewMapDataUrl)
       : sitShot.dataUrl
   } finally {
+    savedVisibility.forEach((vis, layer) => {
+      layer.visible = vis
+    })
+  }
+}
+
+
+/**
+ * Recaptures ONLY one specific interference map using the user's CURRENT WebMap pan & zoom,
+ * keeping its layer isolated and compositing its official legend / judicial popup card.
+ */
+export async function recaptureSingleInterferenceMap(
+  runtime: UgmMapRuntime,
+  item: UgmQueueItem,
+  inf: InterferenceResult
+): Promise<string> {
+  const { view, webMap, operationalLayers } = runtime
+  const target = operationalLayers.find((op) => op.id === inf.layerId)
+  if (!target) return inf.mapImageDataUrl
+
+  const savedVisibility = new Map<Layer, boolean>()
+  webMap.layers.forEach((l) => {
+    if (l.id === 'ugm-aoi-layer') return
+    savedVisibility.set(l, l.visible)
+    l.visible = false
+  })
+  operationalLayers.forEach((op) => {
+    savedVisibility.set(op.layer, op.layer.visible)
+    op.layer.visible = false
+    op.parents.forEach((p) => {
+      if (!savedVisibility.has(p)) savedVisibility.set(p, p.visible)
+      p.visible = false
+    })
+  })
+
+  const prevLabelsVisible = target.layer.labelsVisible
+  const prevMinScale = target.layer.minScale
+  const prevMaxScale = target.layer.maxScale
+
+  try {
+    const geom = geojsonToArcGISGeometry(item.feature)
+    runtime.aoiLayer.removeAll()
+    runtime.aoiLayer.add(
+      new Graphic({
+        geometry: geom,
+        symbol: geom.type === 'point' ? AOI_POINT_SYMBOL : AOI_POLY_SYMBOL,
+      })
+    )
+    const refG = buildRefPointGraphic(item.feature, true)
+    if (refG) runtime.aoiLayer.add(refG)
+
+    target.parents.forEach((p) => {
+      p.visible = true
+    })
+    target.layer.labelsVisible = false
+    target.layer.minScale = 0
+    target.layer.maxScale = 0
+    target.layer.visible = true
+
+    await waitForLayerRender(view, target.layer)
+    const shot = await view.takeScreenshot({ format: 'jpg', quality: 88, width: 1080, height: 660 })
+    return await compositeLegendCard(shot.dataUrl, inf)
+  } finally {
+    target.layer.labelsVisible = prevLabelsVisible
+    target.layer.minScale = prevMinScale
+    target.layer.maxScale = prevMaxScale
     savedVisibility.forEach((vis, layer) => {
       layer.visible = vis
     })
