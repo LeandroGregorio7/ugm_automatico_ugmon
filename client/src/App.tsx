@@ -25,7 +25,7 @@ import {
   UploadCloud,
   X,
 } from 'lucide-react'
-import ImageAnnotationEditor, { renderCompositeAnnotatedImage } from '@/components/ImageAnnotationEditor'
+import ImageAnnotationEditor, { renderCompositeAnnotatedImage, type CropViewport } from '@/components/ImageAnnotationEditor'
 import {
   DEFAULT_PORTAL_SETTINGS,
   captureNativeLayerMaps,
@@ -515,7 +515,7 @@ export default function App() {
 
   const handleUploadHistImages = async (files: FileList | null) => {
     if (!files || !activeItem) return
-    const added: Array<{ year: string; dataUrl: string; label: string }> = []
+    const added: Array<{ year: string; dataUrl: string; fullDataUrl: string; label: string }> = []
     for (const f of Array.from(files)) {
       const match = f.name.match(/20[1-2][0-9]/)
       const year = uploadHistYear === 'auto' ? (match ? match[0] : '2025') : uploadHistYear
@@ -524,9 +524,18 @@ export default function App() {
         reader.onload = () => resolve(String(reader.result || ''))
         reader.readAsDataURL(f)
       })
-      added.push({ year, dataUrl, label: f.name })
+      added.push({ year, dataUrl, fullDataUrl: dataUrl, label: f.name })
     }
-    updateActiveItem((it) => ({ ...it, histImages: [...it.histImages, ...added] }))
+    // Attach full prints to active UGM AND share with any other UGM in the queue that has no images yet
+    setQueue((prev) =>
+      prev.map((it) =>
+        it.id === activeId
+          ? { ...it, histImages: [...it.histImages, ...added] }
+          : it.histImages.length === 0
+          ? { ...it, histImages: added.map((a) => ({ ...a })) }
+          : it
+      )
+    )
   }
 
   const handleAnalyzeConfidenceProfile = async () => {
@@ -684,6 +693,7 @@ export default function App() {
         croppedImgs.push({
           year: yrEntry.img.year,
           dataUrl: croppedBundle.annotatedDataUrl,
+          fullDataUrl: yrEntry.img.fullDataUrl || yrEntry.img.dataUrl,
           annotatedDataUrl: croppedBundle.annotatedDataUrl,
           cleanBgDataUrl: croppedBundle.cleanBgDataUrl,
           autoBoxes: croppedBundle.autoBoxes,
@@ -848,6 +858,133 @@ export default function App() {
       }
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Erro na detecção automática.')
+    } finally {
+      setBusyMessage('')
+    }
+  }
+
+  const cropDataUrlByViewport = async (fullUrl: string, vp: CropViewport): Promise<string> => {
+    return new Promise((resolve) => {
+      const img = new Image()
+      img.crossOrigin = 'anonymous'
+      img.onload = () => {
+        const fw = img.naturalWidth || img.width || 960
+        const fh = img.naturalHeight || img.height || 600
+        const sx = Math.max(0, Math.round(vp.x * fw))
+        const sy = Math.max(0, Math.round(vp.y * fh))
+        const sw = Math.max(40, Math.min(fw - sx, Math.round(vp.w * fw)))
+        const sh = Math.max(40, Math.min(fh - sy, Math.round(vp.h * fh)))
+        const outW = 900
+        const outH = 560
+        const canvas = document.createElement('canvas')
+        canvas.width = outW
+        canvas.height = outH
+        const ctx = canvas.getContext('2d')
+        if (!ctx) {
+          resolve(fullUrl)
+          return
+        }
+        ctx.drawImage(img, sx, sy, sw, sh, 0, 0, outW, outH)
+        resolve(canvas.toDataURL('image/jpeg', 0.92))
+      }
+      img.onerror = () => resolve(fullUrl)
+      img.src = fullUrl
+    })
+  }
+
+  /**
+   * Synchronizes the exact framed viewport (pan + zoom) across ALL years of the active UGM
+   * and runs individual building detection on every year simultaneously!
+   */
+  const handleSyncViewportAndDetect = async (vp: CropViewport, chosenBorder: BorderMaskColor) => {
+    if (!activeItem || activeItem.histImages.length === 0) return
+    setBusyMessage(`Sincronizando enquadramento em ${activeItem.histImages.length} ano(s) e detectando edificações...`)
+    try {
+      const sortedImgs = [...activeItem.histImages].sort(
+        (a, b) => (parseInt(a.year, 10) || 0) - (parseInt(b.year, 10) || 0)
+      )
+      const perYearResults: Array<{
+        img: (typeof sortedImgs)[number]
+        croppedRaw: string
+        buildings: Awaited<ReturnType<typeof detectBuildingsInImage>>['buildings']
+        polygons: DrawnPolygonRegion[]
+      }> = []
+      let refPolygons: DrawnPolygonRegion[] | undefined
+
+      for (const img of sortedImgs) {
+        const masterSrc = img.fullDataUrl || img.dataUrl
+        const croppedRaw = await cropDataUrlByViewport(masterSrc, vp)
+        const res = await detectBuildingsInImage(croppedRaw, img.year, {
+          ...DEFAULT_DETECTION_OPTIONS,
+          minConfidence: detectMinConf,
+          minAreaPx: detectMinArea,
+          minRectangularity: detectMinRect,
+          minEdgeContrast: detectMinEdge,
+          enabledColors: detectColors,
+          borderColor: chosenBorder,
+          referencePolygons: refPolygons,
+        })
+        if (!refPolygons && res.polygons.length > 0) refPolygons = res.polygons
+        perYearResults.push({ img, croppedRaw, buildings: res.buildings, polygons: res.polygons })
+      }
+
+      const yearlyDetections = perYearResults
+        .map((e) => ({ year: parseInt(e.img.year, 10), buildings: e.buildings }))
+        .filter((x) => !Number.isNaN(x.year))
+      const temporalRows = computeTemporalChanges(yearlyDetections)
+
+      const updatedImages = []
+      for (const entry of perYearResults) {
+        const row = temporalRows.find((r) => String(r.year) === String(entry.img.year))
+        const annotatedDataUrl = await renderAnnotatedDetectionImage(
+          entry.croppedRaw,
+          entry.img.year,
+          entry.buildings,
+          detectMinConf,
+          row ? { added: row.added, removed: row.removed } : undefined,
+          entry.polygons
+        )
+        const cleanBgDataUrl = await renderCleanBackgroundImage(entry.croppedRaw, entry.polygons)
+        updatedImages.push({
+          ...entry.img,
+          dataUrl: entry.croppedRaw,
+          fullDataUrl: entry.img.fullDataUrl || entry.img.dataUrl,
+          cropViewport: vp,
+          annotatedDataUrl,
+          cleanBgDataUrl,
+          autoBoxes: entry.buildings.map((b) => ({
+            x: b.x,
+            y: b.y,
+            w: b.w,
+            h: b.h,
+            confidence: b.confidence,
+            polygon: b.polygon,
+          })),
+          manualShapes: [],
+          deletedShapeIds: [],
+          detectedCount: entry.buildings.length,
+          label: `UGM_${activeItem.ugmNumber}_${entry.img.year}`,
+        })
+      }
+
+      const last = temporalRows[temporalRows.length - 1]
+      const startYr = temporalRows[0]?.year ?? 2018
+      const endYr = last?.year ?? 2026
+      const endTotal = last?.total ?? 0
+      const dynamicNote = `Com base na série temporal (${startYr}–${endYr}), foram detectadas ${endTotal} edificações no último ano analisado (${endYr}), observando-se [descrever eventuais adições, remoções ou manutenção da ocupação ao longo do período], permanecendo assim até a data presente.\n`
+      const methodNote =
+        'Com relação à identificação das edificações, informa-se que as detecções automáticas constituem aproximações obtidas por análise espectral/morfológica de imagens de satélite (Google Earth Pro) sem precisão cartográfica, devendo ser confirmadas em vistoria de campo. Dado o lapso temporal entre a última imagem disponível e a data do relatório, é possível haver novas edificações em campo.\n' +
+        'Ressalta-se que as imagens de satélite utilizadas podem conter deslocamentos e/ou imprecisões geolocacionais. Portanto, é recomendável que essas informações sejam complementadas com dados obtidos em vistoria de campo.'
+
+      updateActiveItem((it) => ({
+        ...it,
+        histImages: updatedImages,
+        occupancy: temporalRows.length > 0 ? temporalRows : it.occupancy,
+        conclusionText: `${dynamicNote}${methodNote}`,
+      }))
+      notify(
+        `Enquadramento sincronizado nos ${updatedImages.length} anos do UGM ${activeItem.ugmNumber}/${activeItem.ugmYear} e edificações detectadas!`
+      )
     } finally {
       setBusyMessage('')
     }
@@ -2969,6 +3106,10 @@ export default function App() {
         return (
           <ImageAnnotationEditor
             imageUrl={curImg.annotatedDataUrl || curImg.dataUrl}
+            fullImageUrl={curImg.fullDataUrl || curImg.dataUrl}
+            initialViewport={curImg.cropViewport}
+            defaultBorderColor={borderMaskColor}
+            onSyncViewportAndDetect={handleSyncViewportAndDetect}
             cleanBgUrl={curImg.cleanBgDataUrl}
             initialAutoBoxes={curImg.autoBoxes}
             initialShapes={curImg.manualShapes}
