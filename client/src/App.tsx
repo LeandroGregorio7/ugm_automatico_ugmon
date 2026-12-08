@@ -453,7 +453,16 @@ export default function App() {
     try {
       const parsed = await parseSessionBackupFile(files[0])
       if (!parsed || !Array.isArray(parsed.queue)) {
-        notify('Arquivo de backup inválido (.ugm.zip ou .ugm.json).')
+        notify('Arquivo de backup inválido. Selecione o arquivo .ugm.zip inteiro (sem descompactar).')
+        return
+      }
+      const hasUnresolvedRefs = parsed.queue.some(
+        (q) =>
+          q.situationMapDataUrl?.startsWith('__img_') ||
+          q.histImages?.some((h) => h.dataUrl?.startsWith('__img_') || h.annotatedDataUrl?.startsWith('__img_'))
+      )
+      if (hasUnresolvedRefs) {
+        notify('Atenção: você selecionou o session.json solto! Selecione o arquivo .ugm.zip inteiro (sem descompactar) para carregar as imagens.')
         return
       }
       applyLoadedSession(parsed)
@@ -2292,9 +2301,9 @@ export default function App() {
                               <span>Tamanho mínimo: <strong>{detectMinArea} px²</strong></span>
                               <input
                                 type="range"
-                                min="8"
-                                max="80"
-                                step="2"
+                                min="20"
+                                max="1200"
+                                step="10"
                                 value={detectMinArea}
                                 onChange={(e) => setDetectMinArea(parseInt(e.target.value, 10))}
                                 className="accent-[#0079C1]"
@@ -3193,7 +3202,9 @@ export default function App() {
                   <li><strong>Isolamento de Múltiplos Polígonos e Alinhamento Procrustes (Invariante à Rotação):</strong> a máscara RGB (<em>Borda Ciano, Amarela ou Vermelha</em>) separa cada polígono desenhado no Google Earth Pro e faz o pareamento geográfico 1-para-1 com os UGMs da fila (testando rotações de câmera de <code>-60°</code> a <code>+60°</code>), recortando automaticamente a imagem exclusiva de cada UGM na ordem exata da fila (<code>Área 1..N</code>).</li>
                   <li><strong>Detector Espectral-Morfológico por Contorno Poligonal:</strong> aplica normalização radiométrica (2%–98%), supressão de vegetação/solo exposto (<em>ExG</em> + HSV), fechamento morfológico de 2 passos (para manter telhados de duas águas e galpões unidos), filtro de borda (<em>Sobel</em>), retangularidade orientada (OBB) e extração do contorno real (<em>Moore-Neighbor + Douglas-Peucker</em>), com controles manuais de <em>Confiança, px², Forma, Borda e Cores de Telhado</em>.</li>
                   <li><strong>Segmentação Interativa com MobileSAM ONNX (<code>onnxruntime-web</code> WASM):</strong> dentro do editor de imagens, o modelo <strong>MobileSAM</strong> (encoder leve <code>1024×1024</code> + decoder oficial da Meta em ONNX, rodando em <code>WASM numThreads=1 + SIMD</code> com cache local) codifica a imagem uma única vez (~2 s em CPU) e segmenta qualquer telhado, galpão, desmatamento ou área de entulho em <strong>~15 ms por clique</strong>.</li>
+                  <li><strong>Enquadramento Interativo Multi-Anos (Pan &amp; Zoom até 16×):</strong> o modo <em>Enquadrar / Mover Área</em> preserva o print inteiro original (<code>fullDataUrl</code>) e permite mover e aproximar livremente até o polígono exato do UGM, sincronizando a mesma janela (<code>cropViewport</code>) em todos os anos simultaneamente e executando a detecção individualmente em cada ano.</li>
                   <li><strong>Edição Vetorial, Ocorrências e Propagação Temporal:</strong> o editor permite apagar segmentos automáticos errados (<em>Borracha</em>), vetorizar edificações (<code>+1</code> na contagem) ou registrar ocorrências e rótulos (<em>Desmatamento, Limpeza, Cercamento, Despejo de Entulho, Esgoto, Aterro, Observação</em>) sem alterar a contagem de edificações. Desenhos aplicados em um ano propagam automaticamente para os anos posteriores até serem apagados.</li>
+                  <li><strong>Persistência de Sessões (IndexedDB Deduplicado + Backup <code>.ugm.zip</code>):</strong> sessões completas podem ser salvas localmente no navegador com deduplicação automática de imagens (reduzindo ~85% do espaço), exclusão sob demanda para liberar disco e exportação/importação portátil em pacote único <code>.ugm.zip</code> (sem descompactar) para continuidade em outro computador.</li>
                 </ol>
                 <p className="bg-amber-50 border border-amber-200 rounded p-2 text-[11px] text-amber-900">
                   <strong>Limitação Cartográfica:</strong> as detecções automáticas, segmentações assistidas e prints do Google Earth Pro constituem aproximações indicativas sem precisão cartográfica (não atendem ao PEC-A), devendo ser confirmadas em vistoria de campo.
@@ -3264,7 +3275,7 @@ export default function App() {
                   <ul className="list-disc pl-5 mt-1 space-y-1">
                     <li>Exporte os prints anuais no <strong>Google Earth Pro</strong> via <em>Arquivo → Salvar → Salvar imagem</em> (sem o painel lateral) com os polígonos desenhados em espessura visível (ex.: ciano, amarelo ou vermelho) e suba todos os anos na Aba 3.</li>
                     <li>Em <strong>Máscara no Print RGB</strong>, selecione a cor da borda usada (ex.: <strong>Borda Ciano</strong>) e clique em <strong>Detectar Edificações</strong>.</li>
-                    <li><strong>Múltiplos polígonos no mesmo print:</strong> o sistema alinha automaticamente os polígonos (mesmo com câmera rotacionada no Google Earth) na ordem exata da fila (<strong>Área 1..N</strong>). Se encontrar o número exato de UGMs, já recorta e distribui sozinho; se aparecer algum objeto extra da mesma cor, ele fica como <em>Não atribuir</em> — basta conferir os seletores e clicar em <strong>Distribuir para a Fila</strong>.</li>
+                    <li><strong>Enquadrar / Mover Área (Recomendado para múltiplos polígonos):</strong> use o seletor <strong>← [Área 1 • UGM ...] →</strong> no topo da Aba 3 para escolher o UGM, clique na miniatura do 1º ano (mais antigo) e clique em <strong>Enquadrar / Mover Área</strong>. Arraste e dê zoom (até <strong>16×</strong>) até enquadrar o polígono exato daquele UGM, escolha a borda (<em>Ciano, Amarela, Vermelha ou Imagem Inteira</em>) e clique em <strong>Sincronizar Todos os Anos &amp; Detectar Aqui</strong> — todos os anos ficam alinhados no mesmo zoom e posição com detecção individual automática.</li>
                     <li><strong>Revisão fina no Editor + MobileSAM (1 Clique):</strong> selecione um UGM, clique na miniatura do ano mais antigo (ex.: <code>2018</code>) e use:
                       <ul className="list-disc pl-5 mt-0.5 space-y-0.5">
                         <li><strong>Apagar Segmento/Traço:</strong> clique sobre qualquer segmento automático falso para removê-lo.</li>
@@ -3277,6 +3288,9 @@ export default function App() {
                 </li>
                 <li>
                   <strong>Aba 4 — Revisão de Textos e Exportação:</strong> revise cabeçalho, introdução, observações e assinatura (todos editáveis com clique) e baixe em <strong>Word (.docx)</strong>, <strong>PDF</strong>, <strong>PNGs (Todas)</strong> ou <strong>Lote Completo ZIP</strong>.
+                </li>
+                <li>
+                  <strong>Salvar Sessão &amp; Continuar Depois (ou em Outro PC):</strong> clique no botão verde <strong>Sessões</strong> no topo para salvar todo o progresso no navegador (por data/UGM/grupo) e excluir sessões antigas quando terminar para liberar espaço. Para continuar em outro computador, clique em <strong>Exportar Backup (.ugm.zip)</strong> e, no outro PC, use <strong>Importar Backup (.ugm.zip)</strong> selecionando o <strong>arquivo <code>.ugm.zip</code> inteiro (NÃO descompacte)</strong>.
                 </li>
               </ol>
 
@@ -3502,7 +3516,7 @@ export default function App() {
                     />
                   </label>
                   <span className="text-[10px] text-slate-500">
-                    Use o backup .ugm.zip se quiser continuar em outro computador.
+                    Selecione o arquivo .ugm.zip inteiro (NÃO descompacte) para continuar em outro computador com todas as imagens.
                   </span>
                 </div>
               </div>
