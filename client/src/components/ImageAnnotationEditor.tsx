@@ -1034,8 +1034,10 @@ export default function ImageAnnotationEditor({
               if (tool === 'polygon') finishPolygon()
             }}
             style={{
-              width: `${zoom}%`,
-              maxWidth: 'none',
+              width: zoom === 100 ? 'auto' : `${zoom}%`,
+              height: zoom === 100 ? 'auto' : undefined,
+              maxWidth: zoom === 100 ? '100%' : 'none',
+              maxHeight: zoom === 100 ? '100%' : 'none',
               cursor:
                 tool === 'eraser'
                   ? 'pointer'
