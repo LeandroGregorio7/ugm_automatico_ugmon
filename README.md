@@ -1,4 +1,4 @@
-# UGMON — Gerador Automático de Relatórios UGM (DF Legal)
+# UGMON — Gerador Automatizado de Relatórios UGM (DF Legal)
 
 Aplicação cartográfica em **React + TypeScript + ArcGIS Maps SDK for JavaScript (`@arcgis/core`)** pré-configurada para o Portal ArcGIS Enterprise da DF Legal (`https://monitora.dflegal.df.gov.br/portal`) e o WebMap oficial de Análise de Interferência (`81e8e5a3091d43d5a39e1b75766da974`).
 
