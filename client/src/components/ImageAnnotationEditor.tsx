@@ -5,7 +5,11 @@ import {
   Eraser,
   MapPin,
   Minus,
+  Move,
   Pencil,
+  RefreshCw,
+  ZoomIn,
+  ZoomOut,
   Pentagon,
   Redo2,
   Loader2,
@@ -17,6 +21,7 @@ import {
 } from 'lucide-react'
 import type { ManualAnnotationShape } from '@/types/ugm'
 import { segmentClickWithMobileSam } from '@/lib/mobilesam-onnx'
+import type { BorderMaskColor } from '@/lib/building-detector'
 
 export type DrawTool =
   | 'point'
@@ -397,8 +402,19 @@ export async function renderCompositeAnnotatedImage(
   })
 }
 
+export interface CropViewport {
+  x: number // normalized 0..1 left
+  y: number // normalized 0..1 top
+  w: number // normalized 0..1 width
+  h: number // normalized 0..1 height
+}
+
 interface ImageAnnotationEditorProps {
   imageUrl: string
+  fullImageUrl?: string
+  initialViewport?: CropViewport
+  defaultBorderColor?: BorderMaskColor
+  onSyncViewportAndDetect?: (viewport: CropViewport, borderColor: BorderMaskColor) => Promise<void>
   cleanBgUrl?: string
   initialAutoBoxes?: AutoBoxItem[]
   initialShapes?: ManualAnnotationShape[]
@@ -423,6 +439,10 @@ interface ImageAnnotationEditorProps {
 
 export default function ImageAnnotationEditor({
   imageUrl,
+  fullImageUrl,
+  initialViewport,
+  defaultBorderColor = 'none',
+  onSyncViewportAndDetect,
   cleanBgUrl,
   initialAutoBoxes,
   initialShapes,
@@ -453,6 +473,85 @@ export default function ImageAnnotationEditor({
   const [footerNote, setFooterNote] = useState<string>(initialFooterNote || '')
   const [samBusy, setSamBusy] = useState<boolean>(false)
   const [samStatus, setSamStatus] = useState<string>('')
+  const [framingMode, setFramingMode] = useState<boolean>(false)
+  const [frameBusy, setFrameBusy] = useState<boolean>(false)
+  const [frameBorderColor, setFrameBorderColor] = useState<BorderMaskColor>(defaultBorderColor)
+  const [vpZoom, setVpZoom] = useState<number>(() =>
+    initialViewport ? Math.max(1, Math.min(8, 1 / Math.max(0.12, initialViewport.w))) : 2.5
+  )
+  const [vpCenter, setVpCenter] = useState<{ cx: number; cy: number }>(() =>
+    initialViewport
+      ? { cx: initialViewport.x + initialViewport.w / 2, cy: initialViewport.y + initialViewport.h / 2 }
+      : { cx: 0.5, cy: 0.5 }
+  )
+  const frameCanvasRef = useRef<HTMLCanvasElement | null>(null)
+  const fullImgRef = useRef<HTMLImageElement | null>(null)
+  const [fullImgLoaded, setFullImgLoaded] = useState<number>(0)
+  const panDragRef = useRef<{ active: boolean; lastX: number; lastY: number }>({ active: false, lastX: 0, lastY: 0 })
+
+  useEffect(() => {
+    setFrameBorderColor(defaultBorderColor)
+  }, [defaultBorderColor])
+
+  useEffect(() => {
+    if (!framingMode || !fullImageUrl) return
+    const img = new Image()
+    img.crossOrigin = 'anonymous'
+    img.onload = () => {
+      fullImgRef.current = img
+      setFullImgLoaded((n) => n + 1)
+    }
+    img.src = fullImageUrl
+  }, [framingMode, fullImageUrl])
+
+  const getClampedViewport = (cx: number, cy: number, z: number): CropViewport => {
+    const img = fullImgRef.current
+    const fullW = img?.naturalWidth || 1600
+    const fullH = img?.naturalHeight || 1000
+    const targetAspect = 900 / 560
+    const fullAspect = fullW / Math.max(1, fullH)
+    let w = 1 / Math.max(1, Math.min(8, z))
+    let h = (w * fullAspect) / targetAspect
+    if (h > 1) {
+      h = 1
+      w = Math.min(1, (h * targetAspect) / fullAspect)
+    }
+    const clampedCx = Math.max(w / 2, Math.min(1 - w / 2, cx))
+    const clampedCy = Math.max(h / 2, Math.min(1 - h / 2, cy))
+    return { x: clampedCx - w / 2, y: clampedCy - h / 2, w, h }
+  }
+
+  useEffect(() => {
+    if (!framingMode) return
+    const canvas = frameCanvasRef.current
+    const img = fullImgRef.current
+    if (!canvas || !img) return
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+    const vp = getClampedViewport(vpCenter.cx, vpCenter.cy, vpZoom)
+    const sx = vp.x * img.naturalWidth
+    const sy = vp.y * img.naturalHeight
+    const sw = vp.w * img.naturalWidth
+    const sh = vp.h * img.naturalHeight
+    ctx.clearRect(0, 0, canvas.width, canvas.height)
+    ctx.drawImage(img, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height)
+
+    // Subtle framing crosshair + border indicator
+    ctx.save()
+    ctx.strokeStyle = 'rgba(250, 204, 21, 0.9)'
+    ctx.lineWidth = 3
+    ctx.strokeRect(2, 2, canvas.width - 4, canvas.height - 4)
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.55)'
+    ctx.lineWidth = 1
+    ctx.beginPath()
+    ctx.moveTo(canvas.width / 2 - 14, canvas.height / 2)
+    ctx.lineTo(canvas.width / 2 + 14, canvas.height / 2)
+    ctx.moveTo(canvas.width / 2, canvas.height / 2 - 14)
+    ctx.lineTo(canvas.width / 2, canvas.height / 2 + 14)
+    ctx.stroke()
+    ctx.restore()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [framingMode, fullImgLoaded, vpCenter, vpZoom])
 
   const [shapes, setShapes] = useState<ManualAnnotationShape[]>(initialShapes || [])
   const [autoBoxes, setAutoBoxes] = useState<AutoBoxItem[]>(initialAutoBoxes || [])
@@ -854,7 +953,21 @@ export default function ImageAnnotationEditor({
             </span>
           </div>
           <div className="flex items-center gap-1.5 flex-wrap">
-            {[100, 150, 200, 300].map((z) => (
+            {fullImageUrl && onSyncViewportAndDetect && (
+              <button
+                onClick={() => setFramingMode((v) => !v)}
+                className={`px-2.5 py-0.5 rounded text-[11px] font-bold inline-flex items-center gap-1 transition ${
+                  framingMode
+                    ? 'bg-amber-400 text-slate-900'
+                    : 'bg-emerald-500 hover:bg-emerald-600 text-white'
+                }`}
+                title="Arraste sobre o print inteiro do Google Earth para enquadrar a área exata deste UGM e sincronizar todos os anos"
+              >
+                <Move className="w-3.5 h-3.5" />
+                {framingMode ? 'Voltar para Edição' : 'Enquadrar / Mover Área'}
+              </button>
+            )}
+            {!framingMode && [100, 150, 200, 300].map((z) => (
               <button
                 key={z}
                 onClick={() => setZoom(z)}
@@ -1022,6 +1135,114 @@ export default function ImageAnnotationEditor({
           </div>
         </div>
 
+        {framingMode && fullImageUrl && onSyncViewportAndDetect ? (
+          <div className="flex-1 flex flex-col bg-slate-950 overflow-hidden">
+            <div className="bg-amber-50 border-b border-amber-300 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-bold text-amber-900">
+                  Arraste a imagem para mover até o local exato deste UGM:
+                </span>
+                <div className="inline-flex items-center gap-1 bg-white border border-slate-300 rounded px-1.5 py-0.5">
+                  <button
+                    onClick={() => setVpZoom((z) => Math.max(1, Number((z / 1.3).toFixed(2))))}
+                    className="p-0.5 hover:bg-slate-100 rounded"
+                    title="Afastar (Zoom Out)"
+                  >
+                    <ZoomOut className="w-3.5 h-3.5 text-slate-700" />
+                  </button>
+                  <span className="text-[11px] font-bold text-[#0F3D5E] min-w-[40px] text-center">
+                    {vpZoom.toFixed(1)}x
+                  </span>
+                  <button
+                    onClick={() => setVpZoom((z) => Math.min(8, Number((z * 1.3).toFixed(2))))}
+                    className="p-0.5 hover:bg-slate-100 rounded"
+                    title="Aproximar (Zoom In)"
+                  >
+                    <ZoomIn className="w-3.5 h-3.5 text-slate-700" />
+                  </button>
+                  <button
+                    onClick={() => {
+                      setVpZoom(1)
+                      setVpCenter({ cx: 0.5, cy: 0.5 })
+                    }}
+                    className="ml-1 px-1.5 py-0.5 rounded bg-slate-100 hover:bg-slate-200 text-[10px] font-semibold text-slate-700"
+                  >
+                    Ver Tudo
+                  </button>
+                </div>
+                <select
+                  value={frameBorderColor}
+                  onChange={(e) => setFrameBorderColor(e.target.value as BorderMaskColor)}
+                  className="border border-slate-300 rounded px-2 py-1 bg-white text-[11px] font-semibold text-slate-800"
+                  title="Modo de detecção nesta posição"
+                >
+                  <option value="cyan">Detectar dentro da Borda Ciano</option>
+                  <option value="yellow">Detectar dentro da Borda Amarela</option>
+                  <option value="red">Detectar dentro da Borda Vermelha</option>
+                  <option value="none">Detectar na Imagem Inteira (enquadrada)</option>
+                </select>
+              </div>
+              <button
+                disabled={frameBusy}
+                onClick={async () => {
+                  const vp = getClampedViewport(vpCenter.cx, vpCenter.cy, vpZoom)
+                  setFrameBusy(true)
+                  try {
+                    await onSyncViewportAndDetect(vp, frameBorderColor)
+                    loadedKeyRef.current = '' // force editor reload with freshly cropped & detected image!
+                    setFramingMode(false)
+                  } finally {
+                    setFrameBusy(false)
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#00897B] hover:bg-[#007568] text-white font-bold text-xs disabled:opacity-50 shadow"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${frameBusy ? 'animate-spin' : ''}`} />
+                {frameBusy
+                  ? 'Sincronizando todos os anos e detectando...'
+                  : 'Sincronizar Todos os Anos & Detectar Aqui'}
+              </button>
+            </div>
+            <div className="flex-1 flex items-center justify-center p-3 overflow-hidden">
+              <canvas
+                ref={frameCanvasRef}
+                width={900}
+                height={560}
+                onMouseDown={(e) => {
+                  panDragRef.current = { active: true, lastX: e.clientX, lastY: e.clientY }
+                }}
+                onMouseMove={(e) => {
+                  if (!panDragRef.current.active) return
+                  const canvas = frameCanvasRef.current
+                  if (!canvas) return
+                  const rect = canvas.getBoundingClientRect()
+                  const dx = (e.clientX - panDragRef.current.lastX) / Math.max(1, rect.width)
+                  const dy = (e.clientY - panDragRef.current.lastY) / Math.max(1, rect.height)
+                  panDragRef.current.lastX = e.clientX
+                  panDragRef.current.lastY = e.clientY
+                  const vp = getClampedViewport(vpCenter.cx, vpCenter.cy, vpZoom)
+                  setVpCenter((prev) => ({
+                    cx: Math.max(vp.w / 2, Math.min(1 - vp.w / 2, prev.cx - dx * vp.w)),
+                    cy: Math.max(vp.h / 2, Math.min(1 - vp.h / 2, prev.cy - dy * vp.h)),
+                  }))
+                }}
+                onMouseUp={() => {
+                  panDragRef.current.active = false
+                }}
+                onMouseLeave={() => {
+                  panDragRef.current.active = false
+                }}
+                onWheel={(e) => {
+                  e.preventDefault()
+                  const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18
+                  setVpZoom((z) => Math.max(1, Math.min(8, Number((z * factor).toFixed(2)))))
+                }}
+                style={{ maxWidth: '100%', maxHeight: '100%', cursor: 'grab' }}
+                className="rounded shadow-xl border border-amber-400/60 bg-black select-none"
+              />
+            </div>
+          </div>
+        ) : (
         <div className="flex-1 overflow-auto bg-slate-900 p-3 flex items-start justify-center">
           <canvas
             ref={canvasRef}
@@ -1048,6 +1269,7 @@ export default function ImageAnnotationEditor({
             className="rounded shadow-lg border border-slate-700 bg-black"
           />
         </div>
+        )}
 
         <div className="bg-slate-100 border-t border-slate-200 px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 shrink-0">
           <div className="flex items-center gap-2 flex-1 min-w-[260px]">
