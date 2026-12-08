@@ -477,7 +477,7 @@ export default function ImageAnnotationEditor({
   const [frameBusy, setFrameBusy] = useState<boolean>(false)
   const [frameBorderColor, setFrameBorderColor] = useState<BorderMaskColor>(defaultBorderColor)
   const [vpZoom, setVpZoom] = useState<number>(() =>
-    initialViewport ? Math.max(1, Math.min(8, 1 / Math.max(0.12, initialViewport.w))) : 2.5
+    initialViewport ? Math.max(1, Math.min(16, 1 / Math.max(0.06, initialViewport.w))) : 2.5
   )
   const [vpCenter, setVpCenter] = useState<{ cx: number; cy: number }>(() =>
     initialViewport
@@ -510,7 +510,7 @@ export default function ImageAnnotationEditor({
     const fullH = img?.naturalHeight || 1000
     const targetAspect = 900 / 560
     const fullAspect = fullW / Math.max(1, fullH)
-    let w = 1 / Math.max(1, Math.min(8, z))
+    let w = 1 / Math.max(1, Math.min(16, z))
     let h = (w * fullAspect) / targetAspect
     if (h > 1) {
       h = 1
@@ -1154,7 +1154,7 @@ export default function ImageAnnotationEditor({
                     {vpZoom.toFixed(1)}x
                   </span>
                   <button
-                    onClick={() => setVpZoom((z) => Math.min(8, Number((z * 1.3).toFixed(2))))}
+                    onClick={() => setVpZoom((z) => Math.min(16, Number((z * 1.3).toFixed(2))))}
                     className="p-0.5 hover:bg-slate-100 rounded"
                     title="Aproximar (Zoom In)"
                   >
@@ -1235,7 +1235,7 @@ export default function ImageAnnotationEditor({
                 onWheel={(e) => {
                   e.preventDefault()
                   const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18
-                  setVpZoom((z) => Math.max(1, Math.min(8, Number((z * factor).toFixed(2)))))
+                  setVpZoom((z) => Math.max(1, Math.min(16, Number((z * factor).toFixed(2)))))
                 }}
                 style={{ maxWidth: '100%', maxHeight: '100%', cursor: 'grab' }}
                 className="rounded shadow-xl border border-amber-400/60 bg-black select-none"
