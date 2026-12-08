@@ -44,6 +44,7 @@ import {
   DEFAULT_PORTAL_SETTINGS,
   captureNativeLayerMaps,
   createUgmMapRuntime,
+  recaptureSingleInterferenceMap,
   recaptureSituationMapOnly,
   runSpatialInterference,
   showQueueOnArcGISView,
@@ -163,6 +164,9 @@ export default function App() {
   >([])
   const [polyUgmMap, setPolyUgmMap] = useState<Record<number, string>>({})
   const [inspectorIdx, setInspectorIdx] = useState<number | null>(null)
+  const [mapEditorTarget, setMapEditorTarget] = useState<
+    { kind: 'situation' } | { kind: 'interference'; infId: string } | null
+  >(null)
 
   const activeItem = useMemo(
     () => queue.find((item) => item.id === activeId) || null,
@@ -1251,7 +1255,7 @@ export default function App() {
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <h1 className="text-sm sm:text-base font-bold tracking-tight truncate">
-                UGMON • Gerador de Relatórios UGM
+                UGMON • UGM Automatizado
               </h1>
               <span className="hidden sm:inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold bg-[#0079C1] text-white">
                 ArcGIS Enterprise Native
@@ -2698,6 +2702,15 @@ export default function App() {
                                   >
                                     Usar Vista Atual
                                   </button>
+                                  {activeItem.situationMapDataUrl && (
+                                    <button
+                                      onClick={() => setMapEditorTarget({ kind: 'situation' })}
+                                      className="px-1.5 py-0.5 rounded bg-emerald-100 hover:bg-emerald-200 border border-emerald-300 text-[9px] text-emerald-900 font-semibold"
+                                      title="Desenhar formas, setas, rótulos ou anotações no Mapa 1"
+                                    >
+                                      Editar / Desenhar
+                                    </button>
+                                  )}
                                 </div>
                               </div>
                               <div className="border border-slate-300 bg-slate-100 aspect-[1120/690] w-full flex items-center justify-center overflow-hidden mb-2">
@@ -2790,8 +2803,82 @@ export default function App() {
                       return (
                         <div key={inf.id} className="report-sheet p-3 text-[11px] rounded">
                           <div className="border border-black">
-                            <div className="bg-[#BDD7EE] border-b border-black px-2 py-1 font-bold text-[11px]">
-                              MAPA {idx + 2} - {grpTitle}: {inf.findingText}
+                            <div className="bg-[#BDD7EE] border-b border-black px-2 py-1 font-bold text-[11px] flex flex-wrap items-center justify-between gap-1.5">
+                              <div className="flex-1 min-w-[220px]">
+                                <span>MAPA {idx + 2} - {grpTitle}: </span>
+                                <span
+                                  contentEditable
+                                  suppressContentEditableWarning
+                                  onBlur={(e) => {
+                                    const txt = (e.currentTarget.textContent || '').trim()
+                                    if (!txt) return
+                                    updateActiveItem((it) => ({
+                                      ...it,
+                                      interferences: it.interferences.map((x) =>
+                                        x.id === inf.id ? { ...x, findingText: txt } : x
+                                      ),
+                                    }))
+                                  }}
+                                  className="underline decoration-dotted decoration-slate-600/60 cursor-text px-0.5 rounded hover:bg-white/40"
+                                  title="Clique para editar o título deste mapa (atualiza também na página 1, Word e PDF)"
+                                >
+                                  {inf.findingText}
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-1 shrink-0 font-normal">
+                                <button
+                                  disabled={!!busyMessage}
+                                  onClick={async () => {
+                                    if (!runtimeRef.current || !activeItem) return
+                                    isCapturingRef.current = true
+                                    setBusyMessage(`Recapturando ${inf.layerName} com a vista atual do mapa...`)
+                                    try {
+                                      const newUrl = await recaptureSingleInterferenceMap(
+                                        runtimeRef.current,
+                                        activeItem,
+                                        inf
+                                      )
+                                      updateActiveItem((it) => ({
+                                        ...it,
+                                        interferences: it.interferences.map((x) =>
+                                          x.id === inf.id ? { ...x, mapImageDataUrl: newUrl } : x
+                                        ),
+                                      }))
+                                      notify(`Mapa "${inf.layerName}" atualizado com a vista atual!`)
+                                    } finally {
+                                      isCapturingRef.current = false
+                                      setBusyMessage('')
+                                    }
+                                  }}
+                                  className="px-1.5 py-0.5 rounded bg-white/85 hover:bg-white border border-slate-400 text-[9px] text-[#0F3D5E] font-semibold"
+                                  title="Mova/dê zoom no WebMap à esquerda e clique aqui para recapturar só este mapa"
+                                >
+                                  Usar Vista Atual
+                                </button>
+                                {inf.mapImageDataUrl && (
+                                  <button
+                                    onClick={() => setMapEditorTarget({ kind: 'interference', infId: inf.id })}
+                                    className="px-1.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-[9px] text-white font-semibold"
+                                    title="Desenhar formas, setas, rótulos ou observações sobre este mapa"
+                                  >
+                                    Editar / Desenhar
+                                  </button>
+                                )}
+                                <button
+                                  onClick={() =>
+                                    updateActiveItem((it) => ({
+                                      ...it,
+                                      interferences: it.interferences.map((x) =>
+                                        x.id === inf.id ? { ...x, selected: false } : x
+                                      ),
+                                    }))
+                                  }
+                                  className="px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-[9px] text-white font-bold"
+                                  title="Ocultar este mapa do relatório"
+                                >
+                                  ×
+                                </button>
+                              </div>
                             </div>
                             <div className="p-2">
                               <div className="aspect-[1080/660] w-full bg-slate-100 border border-slate-300 flex items-center justify-center overflow-hidden">
@@ -2803,12 +2890,30 @@ export default function App() {
                                   />
                                 ) : (
                                   <span className="text-[10px] text-slate-500">
-                                    Aguardando captura automática do WebMap.
+                                    Aguardando captura do portal Monitora/DF.
                                   </span>
                                 )}
                               </div>
                               <div className="text-center text-[10px] mt-1.5">
-                                Fonte: {inf.source}. Acessado em {activeItem.date}
+                                Fonte:{' '}
+                                <span
+                                  contentEditable
+                                  suppressContentEditableWarning
+                                  onBlur={(e) => {
+                                    const txt = (e.currentTarget.textContent || '').trim()
+                                    if (!txt) return
+                                    updateActiveItem((it) => ({
+                                      ...it,
+                                      interferences: it.interferences.map((x) =>
+                                        x.id === inf.id ? { ...x, source: txt } : x
+                                      ),
+                                    }))
+                                  }}
+                                  className="underline decoration-dotted cursor-text"
+                                >
+                                  {inf.source}
+                                </span>
+                                . Acessado em {activeItem.date}
                               </div>
                             </div>
                           </div>
@@ -3259,7 +3364,7 @@ export default function App() {
             <div className="bg-[#0079C1] text-white px-5 py-3 flex items-center justify-between shrink-0">
               <div className="flex items-center gap-2 font-bold text-sm">
                 <HelpCircle className="w-4 h-4" />
-                <span>Tutorial Passo a Passo — Da Análise de Interferência ao Relatório UGM Automático</span>
+                <span>Tutorial Passo a Passo — Da Análise de Interferência ao Relatório UGM Automatizado</span>
               </div>
               <button onClick={() => setShowHelpModal(false)} className="hover:text-amber-300">
                 <X className="w-4 h-4" />
@@ -3615,6 +3720,47 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {/* EDITOR DE DESENHO E ANOTAÇÕES PARA MAPA 1 E MAPAS DE INTERFERÊNCIA */}
+      {mapEditorTarget && activeItem && (() => {
+        const isSit = mapEditorTarget.kind === 'situation'
+        const targetInf = !isSit
+          ? activeItem.interferences.find((x) => x.id === mapEditorTarget.infId)
+          : null
+        const imgUrl = isSit ? activeItem.situationMapDataUrl : targetInf?.mapImageDataUrl || ''
+        if (!imgUrl) return null
+        return (
+          <ImageAnnotationEditor
+            imageUrl={imgUrl}
+            yearLabel={activeItem.ugmYear}
+            title={
+              isSit
+                ? `Editar / Anotar — Mapa 1: Situação (UGM ${activeItem.ugmNumber}/${activeItem.ugmYear})`
+                : `Editar / Anotar — ${targetInf?.layerName || 'Mapa de Interferência'}`
+            }
+            hasPrev={false}
+            hasNext={false}
+            onPrev={() => {}}
+            onNext={() => {}}
+            onApply={(mergedUrl) => {
+              if (isSit) {
+                updateActiveItem((it) => ({ ...it, situationMapDataUrl: mergedUrl }))
+                notify('Anotações aplicadas ao Mapa 1: Situação!')
+              } else if (targetInf) {
+                updateActiveItem((it) => ({
+                  ...it,
+                  interferences: it.interferences.map((x) =>
+                    x.id === targetInf.id ? { ...x, mapImageDataUrl: mergedUrl } : x
+                  ),
+                }))
+                notify(`Anotações aplicadas ao mapa "${targetInf.layerName}"!`)
+              }
+              setMapEditorTarget(null)
+            }}
+            onClose={() => setMapEditorTarget(null)}
+          />
+        )
+      })()}
 
       {/* TOAST */}
       {toast && (
