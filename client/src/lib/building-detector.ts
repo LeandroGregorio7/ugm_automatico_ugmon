@@ -41,6 +41,7 @@ export interface DetectionOptions {
   enabledColors?: EnabledRoofColors
   borderColor?: BorderMaskColor
   referencePolygons?: DrawnPolygonRegion[]
+  singlePolygonMode?: boolean // true when detecting inside a zoomed single-UGM crop (merges border edges clipped by frame!)
 }
 
 export interface ImageDetectionResult {
@@ -177,7 +178,8 @@ export function extractDrawnPolygons(
   targetW: number,
   targetH: number,
   borderColor: BorderMaskColor,
-  referencePolygons?: DrawnPolygonRegion[]
+  referencePolygons?: DrawnPolygonRegion[],
+  singlePolygonMode = false
 ): DrawnPolygonRegion[] {
   if (borderColor === 'none') return []
   const totalPx = targetW * targetH
@@ -266,7 +268,26 @@ export function extractDrawnPolygons(
     }
   }
 
-  const regions: DrawnPolygonRegion[] = clusters
+  // In zoomed single-UGM framing mode, the main cyan/yellow/red polygon may touch the top/bottom/left/right
+  // edge of the crop and split into 2-4 edge segments. Merge the main segments into ONE unified polygon hull!
+  let finalClusters = clusters
+  if (singlePolygonMode && clusters.length > 1) {
+    const maxPts = Math.max(...clusters.map((c) => c.pts.length))
+    const mainClusters = clusters.filter((c) => c.pts.length >= maxPts * 0.14)
+    const toMerge = mainClusters.length > 0 ? mainClusters : clusters
+    const allPts: Array<[number, number]> = []
+    let minX = targetW, minY = targetH, maxX = 0, maxY = 0
+    for (const c of toMerge) {
+      for (const p of c.pts) allPts.push(p)
+      if (c.minX < minX) minX = c.minX
+      if (c.minY < minY) minY = c.minY
+      if (c.maxX > maxX) maxX = c.maxX
+      if (c.maxY > maxY) maxY = c.maxY
+    }
+    finalClusters = [{ pts: allPts, minX, minY, maxX, maxY }]
+  }
+
+  const regions: DrawnPolygonRegion[] = finalClusters
     .map((c) => {
       const hull = convexHull(c.pts)
       let area2 = 0
@@ -644,7 +665,8 @@ async function extractBuildingCandidates(
   referencePolygons?: DrawnPolygonRegion[],
   minRectangularity = 0.52,
   minEdgeContrast = 0.16,
-  enabledColors: EnabledRoofColors = { branco: true, cinza: true, laranja: true }
+  enabledColors: EnabledRoofColors = { branco: true, cinza: true, laranja: true },
+  singlePolygonMode = false
 ): Promise<{
   img: HTMLImageElement
   targetW: number
@@ -668,7 +690,7 @@ async function extractBuildingCandidates(
   const data = imgData.data
   const totalPx = targetW * targetH
 
-  const polygons = extractDrawnPolygons(data, targetW, targetH, borderColor, referencePolygons)
+  const polygons = extractDrawnPolygons(data, targetW, targetH, borderColor, referencePolygons, singlePolygonMode)
 
   // Precompute global stretch AND local per-polygon stretches (fixes dry-season 2026 under-detection!)
   const globalStretch = computeBoxStretch(data, targetW, 0, 0, targetW - 1, targetH - 1)
@@ -1139,7 +1161,8 @@ export async function detectBuildingsInImage(
     options.referencePolygons,
     options.minRectangularity ?? DEFAULT_DETECTION_OPTIONS.minRectangularity,
     options.minEdgeContrast ?? DEFAULT_DETECTION_OPTIONS.minEdgeContrast,
-    options.enabledColors ?? DEFAULT_DETECTION_OPTIONS.enabledColors
+    options.enabledColors ?? DEFAULT_DETECTION_OPTIONS.enabledColors,
+    Boolean(options.singlePolygonMode)
   )
   const filtered = candidates.filter((b) => b.confidence >= options.minConfidence)
   const perPolygonCounts = polygons.map((poly) => ({
