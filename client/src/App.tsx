@@ -811,7 +811,7 @@ export default function App() {
         setMultiPolySummary(summaries)
         const geoMap = computeGeoPolyMap(summaries)
         setPolyUgmMap(geoMap)
-        if (queue.length >= 2 && summaries.length === queue.length) {
+        if (queue.length >= 2 && Object.values(geoMap).filter(Boolean).length === queue.length) {
           const assignedCount = await distributePolygonsToQueue(rawPerImg, summaries, confToUse, geoMap)
           notify(`Detecção concluída e ${assignedCount} área(s) recortadas automaticamente — 1 para cada UGM da fila!`)
         } else {
@@ -1563,10 +1563,49 @@ export default function App() {
             {/* TAB 3: OCCUPANCY HISTORY */}
             {activeTab === 'history' && (
               <div className="bg-white rounded-lg border border-[#DDE3EA] p-3.5 shadow-sm space-y-3">
-                <h2 className="text-xs font-bold uppercase tracking-wider text-[#0F3D5E] flex items-center gap-1.5">
-                  <History className="w-4 h-4 text-[#0079C1]" />
-                  Histórico de Ocupações (Google Earth Pro)
-                </h2>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-xs font-bold uppercase tracking-wider text-[#0F3D5E] flex items-center gap-1.5">
+                    <History className="w-4 h-4 text-[#0079C1]" />
+                    Histórico de Ocupações (Google Earth Pro)
+                  </h2>
+                  {queue.length > 1 && (
+                    <div className="flex items-center gap-1 bg-sky-50 border border-sky-200 rounded-lg px-2 py-1 text-[11px]">
+                      <button
+                        onClick={() => {
+                          const curI = queue.findIndex((q) => q.id === activeId)
+                          if (curI > 0) setActiveId(queue[curI - 1].id)
+                        }}
+                        disabled={queue.findIndex((q) => q.id === activeId) <= 0}
+                        className="px-1.5 py-0.5 rounded bg-white border border-slate-300 hover:bg-slate-100 disabled:opacity-40 font-bold"
+                        title="UGM anterior"
+                      >
+                        ←
+                      </button>
+                      <select
+                        value={activeId || ''}
+                        onChange={(e) => setActiveId(e.target.value)}
+                        className="border border-slate-300 rounded px-1.5 py-0.5 bg-white text-[11px] font-semibold text-[#0F3D5E] max-w-[230px]"
+                      >
+                        {queue.map((q, qI) => (
+                          <option key={q.id} value={q.id}>
+                            Área {qI + 1} • UGM {q.ugmNumber}/{q.ugmYear} ({q.histImages.length} img)
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        onClick={() => {
+                          const curI = queue.findIndex((q) => q.id === activeId)
+                          if (curI >= 0 && curI < queue.length - 1) setActiveId(queue[curI + 1].id)
+                        }}
+                        disabled={queue.findIndex((q) => q.id === activeId) >= queue.length - 1}
+                        className="px-1.5 py-0.5 rounded bg-white border border-slate-300 hover:bg-slate-100 disabled:opacity-40 font-bold"
+                        title="Próximo UGM"
+                      >
+                        →
+                      </button>
+                    </div>
+                  )}
+                </div>
                 {!activeItem ? (
                   <p className="text-xs text-slate-500 italic py-4 text-center">
                     Selecione um item na fila para editar o histórico de edificações.
@@ -1817,10 +1856,31 @@ export default function App() {
                                   const matchedUgmIdx = queue.findIndex((q) => q.id === mappedId)
                                   const displayAreaNum = matchedUgmIdx !== -1 ? matchedUgmIdx + 1 : mp.polygonIndex
                                   return (
-                                    <div key={mp.polygonIndex} className="bg-white border border-emerald-200 rounded px-2 py-1 text-[10px] flex flex-col gap-1">
-                                      <div>
-                                        <strong>{matchedUgmIdx !== -1 ? `Área ${displayAreaNum}` : `Extra #${mp.polygonIndex}`}:</strong>{' '}
-                                        {last ? `Total ${last.total} (+${last.added} / -${last.removed} em ${last.year})` : '—'}
+                                    <div
+                                      key={mp.polygonIndex}
+                                      className={`rounded px-2 py-1 text-[10px] flex flex-col gap-1 border transition ${
+                                        mappedId && mappedId === activeId
+                                          ? 'bg-sky-50 border-[#0079C1] ring-1 ring-[#0079C1]'
+                                          : 'bg-white border-emerald-200'
+                                      }`}
+                                    >
+                                      <div className="flex items-center justify-between gap-1">
+                                        <div>
+                                          <strong>{matchedUgmIdx !== -1 ? `Área ${displayAreaNum}` : `Extra #${mp.polygonIndex}`}:</strong>{' '}
+                                          {last ? `Total ${last.total} (+${last.added} / -${last.removed} em ${last.year})` : '—'}
+                                        </div>
+                                        {mappedId && (
+                                          <button
+                                            onClick={() => setActiveId(mappedId)}
+                                            className={`px-1.5 py-0.5 rounded text-[9px] font-bold shrink-0 ${
+                                              mappedId === activeId
+                                                ? 'bg-[#0F3D5E] text-white'
+                                                : 'bg-sky-100 text-[#0F3D5E] hover:bg-sky-200'
+                                            }`}
+                                          >
+                                            {mappedId === activeId ? 'Ativo' : 'Abrir'}
+                                          </button>
+                                        )}
                                       </div>
                                       <select
                                         value={mappedId}
