@@ -886,9 +886,14 @@ export default function App() {
       setBusyMessage(
         `Separando recorte exclusivo para UGM ${qItem.ugmNumber}/${qItem.ugmYear} (Área ${qIdx + 1})...`
       )
+      // Fallback polygon from any year where this polygonIndex was detected so NO year is ever dropped!
+      const fallbackPoly = rawPerImg
+        .map((yr) => yr.polygons.find((p) => p.index === polySummary.polygonIndex))
+        .find((p): p is DrawnPolygonRegion => Boolean(p))
       const croppedImgs: UgmQueueItem['histImages'] = []
       for (const yrEntry of rawPerImg) {
-        const targetPoly = yrEntry.polygons.find((p) => p.index === polySummary.polygonIndex)
+        const targetPoly =
+          yrEntry.polygons.find((p) => p.index === polySummary.polygonIndex) || fallbackPoly
         if (!targetPoly) continue
         const bInPoly = yrEntry.buildings.filter((b) => b.polygonIndex === polySummary.polygonIndex)
         const row = polySummary.rows.find((r) => String(r.year) === String(yrEntry.img.year))
