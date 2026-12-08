@@ -29,11 +29,13 @@ import {
 } from 'lucide-react'
 import ImageAnnotationEditor, { renderCompositeAnnotatedImage, type CropViewport } from '@/components/ImageAnnotationEditor'
 import {
+  buildSessionBackupZip,
   clearAllSessionsFromDb,
   deleteSessionFromDb,
   formatBytesPtBr,
   listSavedSessions,
   loadSessionFromDb,
+  parseSessionBackupFile,
   saveSessionToDb,
   type SavedSessionMeta,
   type SavedSessionPayload,
@@ -392,62 +394,73 @@ export default function App() {
     }
   }
 
-  const handleExportSessionFile = () => {
+  const handleExportSessionFile = async () => {
     if (queue.length === 0) {
       notify('Adicione pelo menos 1 UGM antes de exportar o backup.')
       return
     }
-    const name = sessionNameInput.trim() || buildDefaultSessionName()
-    const first = queue[0]
-    const last = queue[queue.length - 1]
-    const payload: SavedSessionPayload = {
-      id: `backup_${Date.now()}`,
-      name,
-      savedAt: new Date().toISOString(),
-      ugmCount: queue.length,
-      ugmRange:
-        queue.length === 1
-          ? `UGM ${first.ugmNumber}/${first.ugmYear}`
-          : `UGMs ${first.ugmNumber}–${last.ugmNumber}/${first.ugmYear}`,
-      sizeBytes: 0,
-      queue,
-      activeId,
-      batchStartNum,
-      batchYear,
-      batchDate,
-      batchSei,
-      batchAddress,
-      batchAuthor,
-      batchReg,
-      detectMinConf,
-      detectMinArea,
-      detectMinRect,
-      detectMinEdge,
-      borderMaskColor,
+    setSessionBusy(true)
+    try {
+      const name = sessionNameInput.trim() || buildDefaultSessionName()
+      const first = queue[0]
+      const last = queue[queue.length - 1]
+      const payload: SavedSessionPayload = {
+        id: `backup_${Date.now()}`,
+        name,
+        savedAt: new Date().toISOString(),
+        ugmCount: queue.length,
+        ugmRange:
+          queue.length === 1
+            ? `UGM ${first.ugmNumber}/${first.ugmYear}`
+            : `UGMs ${first.ugmNumber}–${last.ugmNumber}/${first.ugmYear}`,
+        sizeBytes: 0,
+        queue,
+        activeId,
+        batchStartNum,
+        batchYear,
+        batchDate,
+        batchSei,
+        batchAddress,
+        batchAuthor,
+        batchReg,
+        detectMinConf,
+        detectMinArea,
+        detectMinRect,
+        detectMinEdge,
+        borderMaskColor,
+      }
+      const blob = await buildSessionBackupZip(payload)
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      const safeName = name.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 48)
+      a.download = `sessao_${safeName}.ugm.zip`
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      setTimeout(() => URL.revokeObjectURL(url), 4000)
+      notify(`Backup exportado com sucesso (${formatBytesPtBr(blob.size)})!`)
+    } catch (err) {
+      notify(`Erro ao exportar backup: ${err instanceof Error ? err.message : String(err)}`)
+    } finally {
+      setSessionBusy(false)
     }
-    const blob = new Blob([JSON.stringify(payload)], { type: 'application/json' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    const safeName = name.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 48)
-    a.download = `sessao_${safeName}.ugm.json`
-    a.click()
-    URL.revokeObjectURL(url)
-    notify(`Backup exportado (${formatBytesPtBr(blob.size)})!`)
   }
 
   const handleImportSessionFile = async (files: FileList | null) => {
     if (!files || files.length === 0) return
+    setSessionBusy(true)
     try {
-      const txt = await files[0].text()
-      const parsed = JSON.parse(txt) as SavedSessionPayload
+      const parsed = await parseSessionBackupFile(files[0])
       if (!parsed || !Array.isArray(parsed.queue)) {
-        notify('Arquivo de backup inválido (.ugm.json).')
+        notify('Arquivo de backup inválido (.ugm.zip ou .ugm.json).')
         return
       }
       applyLoadedSession(parsed)
-    } catch {
-      notify('Não foi possível ler o arquivo de backup .ugm.json.')
+    } catch (err) {
+      notify(`Erro ao importar backup: ${err instanceof Error ? err.message : String(err)}`)
+    } finally {
+      setSessionBusy(false)
     }
   }
 
@@ -3489,7 +3502,7 @@ export default function App() {
                     />
                   </label>
                   <span className="text-[10px] text-slate-500">
-                    Use o backup .ugm.json se quiser continuar em outro computador.
+                    Use o backup .ugm.zip se quiser continuar em outro computador.
                   </span>
                 </div>
               </div>
