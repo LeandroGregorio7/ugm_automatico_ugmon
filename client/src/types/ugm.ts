@@ -72,6 +72,8 @@ export interface ManualAnnotationShape {
 export interface HistoricalImage {
   year: string
   dataUrl: string
+  fullDataUrl?: string
+  cropViewport?: { x: number; y: number; w: number; h: number }
   annotatedDataUrl?: string
   detectedCount?: number
   cleanBgDataUrl?: string
