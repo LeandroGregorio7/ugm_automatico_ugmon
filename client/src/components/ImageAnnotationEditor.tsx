@@ -443,7 +443,7 @@ export default function ImageAnnotationEditor({
   const initialShapeIdsRef = useRef<string[]>([])
 
   const [imgSize, setImgSize] = useState<{ w: number; h: number }>({ w: 960, h: 600 })
-  const [zoom, setZoom] = useState<number>(150)
+  const [zoom, setZoom] = useState<number>(100)
   const [tool, setTool] = useState<DrawTool>('eraser')
   const [category, setCategory] = useState<AnnotationCategoryKey>('edificacao')
   const [color, setColor] = useState<string>('#EF4444')
