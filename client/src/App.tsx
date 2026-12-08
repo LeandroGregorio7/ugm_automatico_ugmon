@@ -980,6 +980,7 @@ export default function App() {
           enabledColors: detectColors,
           borderColor: borderMaskColor,
           referencePolygons: refPolygons,
+          singlePolygonMode: sortedImgs.every((im) => im.label.startsWith('UGM_')),
         })
         if (!refPolygons && res.polygons.length > 0) refPolygons = res.polygons
         rawPerImg.push({ img, buildings: res.buildings, polygons: res.polygons })
@@ -1139,6 +1140,7 @@ export default function App() {
           enabledColors: detectColors,
           borderColor: chosenBorder,
           referencePolygons: refPolygons,
+          singlePolygonMode: true,
         })
         if (!refPolygons && res.polygons.length > 0) refPolygons = res.polygons
         perYearResults.push({ img, croppedRaw, buildings: res.buildings, polygons: res.polygons })
