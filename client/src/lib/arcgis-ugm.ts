@@ -1,4 +1,5 @@
 import Graphic from '@arcgis/core/Graphic'
+import EsriMap from '@arcgis/core/Map'
 import WebMap from '@arcgis/core/WebMap'
 import Portal from '@arcgis/core/portal/Portal'
 import MapView from '@arcgis/core/views/MapView'
@@ -693,6 +694,241 @@ function summarizeAttributes(
   return { finding, detail, cleanAttributes, resolvedClassLabel }
 }
 
+interface ClassProportionEntry {
+  key: string
+  label: string
+  color: string
+  outlineColor: string
+  areaSqm: number
+  attrs: Record<string, unknown>
+  finding: string
+  detail: string
+  cleanAttributes: Array<{ key: string; value: string }>
+}
+
+function normalizePolygonToWgs84(poly: Polygon, targetWkid?: number): Polygon | null {
+  try {
+    if (poly.spatialReference?.wkid === targetWkid) return poly
+    if (targetWkid === 4326 && poly.spatialReference?.isWebMercator) {
+      const geo = webMercatorUtils.webMercatorToGeographic(poly)
+      if (geo && geo.type === 'polygon') return geo as Polygon
+    }
+  } catch {
+    // ignore
+  }
+  return null
+}
+
+function analyzeLayerFeatures(
+  item: DiscoveredOperationalLayer,
+  geom: Point | Polygon,
+  features: __esri.Graphic[],
+  onLog?: (msg: string) => void
+): InterferenceResult | null {
+  if (!features || features.length === 0) return null
+
+  const isJudicial =
+    item.title.toLowerCase().includes('judicial') || item.title.toLowerCase().includes('judiciais')
+  const displayTitle = item.title
+    .replace(/^(geoportal|terrageo|sisdia|df\s*legal)\s*[-–—:]\s*/i, '')
+    .trim()
+
+  const ugmArea =
+    geom.type === 'polygon' ? Math.abs(geometryEngine.geodesicArea(geom, 'square-meters')) : 0
+  const ugmWkid = geom.spatialReference?.wkid
+
+  let hasValidAreaCalc = false
+  const classMap = new Map<string, ClassProportionEntry>()
+
+  for (const feat of features) {
+    const attrs = (feat.attributes || {}) as Record<string, unknown>
+    const leg = resolveLegendFromRenderer(item.layer, attrs)
+    const sum = summarizeAttributes(attrs, item.title, leg.legendLabel)
+    const rawLabel = (sum.resolvedClassLabel || leg.legendLabel || item.title).trim()
+    const classKey = (isJudicial ? sum.finding : rawLabel).toLowerCase()
+
+    let areaSqm = 0
+    if (geom.type === 'polygon' && ugmArea > 1 && feat.geometry && feat.geometry.type === 'polygon') {
+      try {
+        const normPoly = normalizePolygonToWgs84(feat.geometry as Polygon, ugmWkid)
+        if (normPoly) {
+          const inter = geometryEngine.intersect(geom, normPoly)
+          if (inter && inter.type === 'polygon') {
+            areaSqm = Math.abs(geometryEngine.geodesicArea(inter as Polygon, 'square-meters'))
+            hasValidAreaCalc = true
+          } else {
+            hasValidAreaCalc = true
+          }
+        }
+      } catch {
+        // ignore geometry error
+      }
+    }
+
+    const existing = classMap.get(classKey)
+    if (existing) {
+      existing.areaSqm += areaSqm
+    } else {
+      classMap.set(classKey, {
+        key: classKey,
+        label: rawLabel || item.title,
+        color: leg.legendColor,
+        outlineColor: leg.legendOutlineColor,
+        areaSqm,
+        attrs,
+        finding: sum.finding,
+        detail: sum.detail,
+        cleanAttributes: sum.cleanAttributes,
+      })
+    }
+  }
+
+  let classes = Array.from(classMap.values())
+
+  // Minimum overlap rule (>= 15% total across the layer) for polygon UGMs
+  if (geom.type === 'polygon' && ugmArea > 1 && hasValidAreaCalc) {
+    const totalOverlapArea = classes.reduce((acc, c) => acc + c.areaSqm, 0)
+    const totalRatio = totalOverlapArea / ugmArea
+    if (totalRatio < 0.15) {
+      onLog?.(`Ignorada por sobreposição residual (${(totalRatio * 100).toFixed(1)}% < 15%): ${item.title}`)
+      return null
+    }
+    // Sort descending by intersection area (maior proporção -> menor proporção)
+    classes.sort((a, b) => b.areaSqm - a.areaSqm)
+    // Filter out tiny <1% boundary slivers when at least one meaningful class exists
+    const meaningful = classes.filter((c) => c.areaSqm / ugmArea >= 0.01)
+    if (meaningful.length > 0) classes = meaningful
+  }
+
+  const primary = classes[0]
+  let finalFinding = primary.finding
+  let finalDetail = primary.detail || `${features.length} registro(s) intersectado(s)`
+  let finalLegendLabel = primary.label
+  let finalLegendItems: Array<{ color: string; outlineColor: string; label: string; isMatched?: boolean }> = []
+
+  if (classes.length >= 2 && !isJudicial) {
+    const totalArea = classes.reduce((acc, c) => acc + c.areaSqm, 0)
+    const denom = hasValidAreaCalc && totalArea > 0 ? Math.max(ugmArea, totalArea) : 0
+    const rawPcts = classes.map((c) =>
+      denom > 0 ? Math.max(1, Math.round((c.areaSqm / denom) * 100)) : Math.round(100 / classes.length)
+    )
+    // If classes cover essentially the whole UGM (>=95%), normalize percentages to sum cleanly to 100%
+    if (denom > 0 && totalArea >= ugmArea * 0.95) {
+      const pctSum = rawPcts.reduce((a, b) => a + b, 0)
+      if (pctSum !== 100 && rawPcts.length > 0) {
+        rawPcts[0] = Math.max(1, rawPcts[0] + (100 - pctSum))
+      }
+    }
+
+    const taggedParts = classes.map((c, idx) => {
+      const pct = rawPcts[idx]
+      const propTag =
+        idx === 0
+          ? `${pct}% — maior proporção`
+          : idx === classes.length - 1
+          ? `${pct}% — menor proporção`
+          : `${pct}%`
+      return {
+        ...c,
+        pct,
+        taggedLabel: `${c.label} (${propTag})`,
+      }
+    })
+
+    const joinedNames =
+      taggedParts.length === 2
+        ? `${taggedParts[0].taggedLabel} e ${taggedParts[1].taggedLabel}`
+        : `${taggedParts
+            .slice(0, -1)
+            .map((t) => t.taggedLabel)
+            .join(', ')} e ${taggedParts[taggedParts.length - 1].taggedLabel}`
+
+    finalFinding = `${displayTitle}: ${joinedNames}`
+    finalLegendLabel = taggedParts[0].taggedLabel
+    finalDetail = taggedParts.map((t) => t.taggedLabel).join(' | ')
+    finalLegendItems = taggedParts.map((t) => ({
+      color: t.color,
+      outlineColor: t.outlineColor,
+      label: t.taggedLabel,
+      isMatched: true,
+    }))
+  } else if (classes.length >= 2 && isJudicial) {
+    finalFinding = classes.map((c) => c.finding.replace(`${displayTitle} — `, '')).join(' ; ')
+    finalFinding = `${displayTitle} — ${finalFinding}`
+    finalLegendItems = classes.map((c) => ({
+      color: c.color,
+      outlineColor: c.outlineColor,
+      label: c.label,
+      isMatched: true,
+    }))
+  } else {
+    finalLegendItems = [
+      {
+        color: primary.color,
+        outlineColor: primary.outlineColor,
+        label: primary.label || item.title,
+        isMatched: true,
+      },
+    ]
+  }
+
+  return {
+    id: uid('inf'),
+    layerId: item.id,
+    group: item.group,
+    layerName: item.title,
+    findingText: finalFinding,
+    detailText: finalDetail,
+    attributes: primary.cleanAttributes,
+    legendColor: primary.color,
+    legendOutlineColor: primary.outlineColor,
+    legendLabel: finalLegendLabel,
+    legendItems: finalLegendItems,
+    isJudicial,
+    featureCount: features.length,
+    source: `Monitora-DF / ${item.groupTitle}`,
+    selected:
+      !item.title.toLowerCase().includes('regiões administrativas') &&
+      !item.title.toLowerCase().includes('regioes administrativas'),
+    mapImageDataUrl: '',
+  }
+}
+
+export async function refreshInterferenceClasses(
+  runtime: UgmMapRuntime,
+  item: UgmQueueItem,
+  inf: InterferenceResult
+): Promise<Partial<InterferenceResult> | null> {
+  const target = runtime.operationalLayers.find((op) => op.id === inf.layerId)
+  if (!target) return null
+  try {
+    if (!target.layer.loaded) await target.layer.load()
+    const geom = geojsonToArcGISGeometry(item.feature)
+    const query = target.layer.createQuery()
+    query.geometry = geom
+    query.spatialRelationship = 'intersects'
+    query.outFields = ['*']
+    query.returnGeometry = geom.type === 'polygon'
+    if (geom.type === 'polygon') query.outSpatialReference = geom.spatialReference
+    const res = await target.layer.queryFeatures(query)
+    if (!res.features.length) return null
+    const built = analyzeLayerFeatures(target, geom, res.features)
+    if (!built) return null
+    return {
+      findingText: built.findingText,
+      detailText: built.detailText,
+      attributes: built.attributes,
+      legendColor: built.legendColor,
+      legendOutlineColor: built.legendOutlineColor,
+      legendLabel: built.legendLabel,
+      legendItems: built.legendItems,
+      featureCount: built.featureCount,
+    }
+  } catch {
+    return null
+  }
+}
+
 export async function runSpatialInterference(
   runtime: UgmMapRuntime,
   feature: SimpleGeoJSONFeature,
@@ -717,82 +953,10 @@ export async function runSpatialInterference(
         if (geom.type === 'polygon') query.outSpatialReference = geom.spatialReference
         const res = await item.layer.queryFeatures(query)
         if (res.features.length > 0) {
-          // Minimum overlap rule (>= 15%) for polygon UGMs: ignore layers that barely graze a corner (e.g. ARIS edge touch)
-          if (geom.type === 'polygon') {
-            try {
-              const ugmArea = Math.abs(geometryEngine.geodesicArea(geom, 'square-meters'))
-              const polyFeats = res.features
-                .map((f) => f.geometry)
-                .filter((g): g is Polygon => Boolean(g && g.type === 'polygon'))
-              if (ugmArea > 1 && polyFeats.length > 0) {
-                const ugmSr = geom.spatialReference
-                let maxOverlapArea = 0
-                for (const pf of polyFeats) {
-                  // Only compute intersection when spatial references match (both WGS84 or same WKID)
-                  if (pf.spatialReference && ugmSr && pf.spatialReference.wkid === ugmSr.wkid) {
-                    const inter = geometryEngine.intersect(geom, pf)
-                    if (inter && inter.type === 'polygon') {
-                      const a = Math.abs(geometryEngine.geodesicArea(inter as Polygon, 'square-meters'))
-                      if (a > maxOverlapArea) maxOverlapArea = a
-                    }
-                  } else {
-                    // Different SR (e.g. WebMercator 3857 vs 4326): keep feature safely
-                    maxOverlapArea = ugmArea
-                    break
-                  }
-                }
-                const ratio = maxOverlapArea / ugmArea
-                if (ratio < 0.15) {
-                  onLog?.(`Ignorada por sobreposição residual (${(ratio * 100).toFixed(1)}% < 15%): ${item.title}`)
-                  return
-                }
-              }
-            } catch {
-              // If geometryEngine throws on exotic SR, keep feature safely
-            }
+          const built = analyzeLayerFeatures(item, geom, res.features, onLog)
+          if (built) {
+            results.push(built)
           }
-          const firstAttrs = (res.features[0].attributes || {}) as Record<string, unknown>
-          const { legendColor, legendOutlineColor, legendLabel, legendItems } = resolveLegendFromRenderer(item.layer, firstAttrs)
-          const isJudicial = item.title.toLowerCase().includes('judicial') || item.title.toLowerCase().includes('judiciais')
-          const { finding, detail, cleanAttributes, resolvedClassLabel } = summarizeAttributes(
-            firstAttrs,
-            item.title,
-            legendLabel
-          )
-          const finalLegendLabel = resolvedClassLabel || legendLabel
-          const finalLegendItems =
-            legendItems && legendItems.length > 0
-              ? legendItems.map((li, idx) =>
-                  idx === 0 && resolvedClassLabel
-                    ? { ...li, label: resolvedClassLabel, isMatched: true }
-                    : li
-                )
-              : [
-                  {
-                    color: legendColor,
-                    outlineColor: legendOutlineColor,
-                    label: finalLegendLabel || item.title,
-                    isMatched: true,
-                  },
-                ]
-          results.push({
-            id: uid('inf'),
-            layerId: item.id,
-            group: item.group,
-            layerName: item.title,
-            findingText: finding,
-            detailText: detail || `${res.features.length} registro(s) intersectado(s)`,
-            attributes: cleanAttributes,
-            legendColor,
-            legendOutlineColor,
-            legendLabel: finalLegendLabel,
-            legendItems: finalLegendItems,
-            isJudicial,
-            featureCount: res.features.length,
-            source: `Monitora-DF / ${item.groupTitle}`,
-            selected: !item.title.toLowerCase().includes('regiões administrativas') && !item.title.toLowerCase().includes('regioes administrativas'),
-            mapImageDataUrl: '',
-          })
         }
         return
       } catch (err) {
@@ -975,10 +1139,10 @@ async function compositeLegendCard(
         return
       }
 
-      // MODE B: ALL OTHER LAYERS -> Clean COLOR LEGEND ONLY (Color Swatch + Class Name, no attribute popup!)
+      // MODE B: ALL OTHER LAYERS -> High-legibility COLOR LEGEND (all intersected classes ordered by proportion)
       const items =
         inf.legendItems && inf.legendItems.length > 0
-          ? inf.legendItems.slice(0, 6)
+          ? inf.legendItems.slice(0, 8)
           : [
               {
                 color: inf.legendColor || '#0079C1',
@@ -988,49 +1152,54 @@ async function compositeLegendCard(
               },
             ]
 
-      const cardW = Math.min(410, Math.round(img.width * 0.42))
-      ctx.font = '12px Arial, sans-serif'
+      const cardW = Math.min(480, Math.round(img.width * 0.46))
+      ctx.font = 'bold 12.5px Arial, sans-serif'
       const wrappedItems = items.map((it) => ({
         ...it,
-        lines: wrapText(it.label || inf.layerName, cardW - 52, 3),
+        lines: wrapText(it.label || inf.layerName, cardW - 56, 4),
       }))
+      const lineH = 17
       const totalLabelLines = wrappedItems.reduce((acc, it) => acc + it.lines.length, 0)
-      const cardH = Math.min(img.height - 28, 42 + totalLabelLines * 16 + wrappedItems.length * 8 + 8)
+      const cardH = Math.min(img.height - 28, 44 + totalLabelLines * lineH + wrappedItems.length * 10 + 8)
       const x = img.width - cardW - 14
       const y = 14
 
       ctx.save()
-      ctx.shadowColor = 'rgba(15, 23, 42, 0.35)'
-      ctx.shadowBlur = 10
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.96)'
+      ctx.shadowColor = 'rgba(15, 23, 42, 0.38)'
+      ctx.shadowBlur = 12
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.97)'
       ctx.fillRect(x, y, cardW, cardH)
       ctx.restore()
-      ctx.strokeStyle = '#94A3B8'
-      ctx.lineWidth = 1.2
+      ctx.strokeStyle = '#64748B'
+      ctx.lineWidth = 1.4
       ctx.strokeRect(x, y, cardW, cardH)
 
       // Legend header
       ctx.fillStyle = '#0F3D5E'
-      ctx.fillRect(x, y, cardW, 28)
+      ctx.fillRect(x, y, cardW, 30)
       ctx.fillStyle = '#FFFFFF'
-      ctx.font = 'bold 12px Arial, sans-serif'
-      ctx.fillText(`LEGENDA — ${inf.layerName.replace(/^(geoportal|terrageo|sisdia|df\s*legal)\s*[-–—:]\s*/i, '').trim()}`.slice(0, 48), x + 10, y + 18)
+      ctx.font = 'bold 13px Arial, sans-serif'
+      ctx.fillText(
+        `LEGENDA — ${inf.layerName.replace(/^(geoportal|terrageo|sisdia|df\s*legal)\s*[-–—:]\s*/i, '').trim()}`.slice(0, 54),
+        x + 10,
+        y + 20
+      )
 
-      let ly = y + 40
+      let ly = y + 42
       for (const it of wrappedItems) {
         if (ly > y + cardH - 12) break
         if (it.isMatched) {
           ctx.fillStyle = 'rgba(0, 121, 193, 0.09)'
-          ctx.fillRect(x + 5, ly - 4, cardW - 10, it.lines.length * 16 + 6)
+          ctx.fillRect(x + 6, ly - 4, cardW - 12, it.lines.length * lineH + 7)
         }
-        drawSwatch(x + 10, ly, it.color, it.outlineColor)
+        drawSwatch(x + 11, ly, it.color, it.outlineColor)
         ctx.fillStyle = '#0F172A'
-        ctx.font = it.isMatched ? 'bold 11.5px Arial, sans-serif' : '11px Arial, sans-serif'
+        ctx.font = it.isMatched ? 'bold 12.5px Arial, sans-serif' : '12px Arial, sans-serif'
         for (const l of it.lines) {
-          ctx.fillText(l, x + 40, ly + 11)
-          ly += 16
+          ctx.fillText(l, x + 42, ly + 12)
+          ly += lineH
         }
-        ly += 8
+        ly += 10
       }
 
       resolve(canvas.toDataURL('image/jpeg', 0.92))
@@ -1591,5 +1760,258 @@ export async function recaptureInterferenceDynamic(
     savedVisibility.forEach((vis, layer) => {
       layer.visible = vis
     })
+  }
+}
+
+
+export interface IdentifiedFeatureInfo {
+  layerName: string
+  classLabel: string
+  legendColor: string
+  legendOutlineColor: string
+  attributes: Array<{ key: string; value: string }>
+}
+
+export interface InlineInterferenceController {
+  zoomIn: () => Promise<void>
+  zoomOut: () => Promise<void>
+  fitLayer: () => Promise<void>
+  centerUgm: () => Promise<void>
+  setIdentifyActive: (active: boolean) => void
+  captureScreenshot: (infToStamp: InterferenceResult) => Promise<string>
+  destroy: () => void
+}
+
+/**
+ * Mounts an independent, live interactive ArcGIS MapView directly INSIDE an interference card
+ * supporting pan/move, scroll/button zoom, full-layer framing, and click-to-identify attributes!
+ */
+export async function mountInlineInterferenceMap(
+  container: HTMLDivElement,
+  runtime: UgmMapRuntime,
+  item: UgmQueueItem,
+  inf: InterferenceResult,
+  onIdentify: (info: IdentifiedFeatureInfo | null) => void
+): Promise<InlineInterferenceController | null> {
+  const target = runtime.operationalLayers.find((op) => op.id === inf.layerId)
+  if (!target) return null
+  if (!target.layer.loaded) {
+    try {
+      await target.layer.load()
+    } catch {
+      // continue
+    }
+  }
+
+  const clonedLayer = new FeatureLayer({
+    url: target.layer.url,
+    layerId: target.layer.layerId,
+    title: target.layer.title,
+    opacity: typeof target.layer.opacity === 'number' ? target.layer.opacity : 0.85,
+    renderer: (target.layer.renderer as any)?.clone
+      ? (target.layer.renderer as any).clone()
+      : target.layer.renderer,
+    definitionExpression: target.layer.definitionExpression || undefined,
+    outFields: ['*'],
+    minScale: 0,
+    maxScale: 0,
+    labelsVisible: false,
+    popupEnabled: false,
+  })
+
+  const ugmLayer = new GraphicsLayer({ id: 'inline-ugm-aoi', listMode: 'hide' })
+  const geom = geojsonToArcGISGeometry(item.feature)
+  ugmLayer.add(
+    new Graphic({
+      geometry: geom,
+      symbol: geom.type === 'point' ? AOI_POINT_SYMBOL : AOI_POLY_SYMBOL,
+    })
+  )
+  const refG = buildRefPointGraphic(item.feature, true)
+  if (refG) ugmLayer.add(refG)
+
+  const clonedBasemap =
+    runtime.webMap.basemap && typeof (runtime.webMap.basemap as any).clone === 'function'
+      ? (runtime.webMap.basemap as any).clone()
+      : 'hybrid'
+
+  const inlineMap = new EsriMap({
+    basemap: clonedBasemap,
+    layers: [clonedLayer, ugmLayer],
+  })
+
+  const inlineView = new MapView({
+    container,
+    map: inlineMap,
+    popupEnabled: false,
+    constraints: { snapToZoom: false },
+    ui: { components: [] },
+  })
+
+  await inlineView.when()
+
+  const centerUgm = async () => {
+    try {
+      if (geom.type === 'polygon' && geom.extent) {
+        await inlineView.goTo(geom.extent.expand(2.3), { animate: false })
+      } else if (geom.type === 'point') {
+        await inlineView.goTo({ target: geom, zoom: 16.5 }, { animate: false })
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  await centerUgm()
+
+  let identifyActive = true
+  let clickHighlight: Graphic | null = null
+  let fitHighlight: Graphic | null = null
+
+  const clickHandle = inlineView.on('click', async (event) => {
+    if (!identifyActive) return
+    try {
+      const toleranceMeters = Math.max(2, (inlineView.resolution || 1) * 6)
+      const q = clonedLayer.createQuery()
+      q.geometry = event.mapPoint
+      q.distance = toleranceMeters
+      q.units = 'meters'
+      q.spatialRelationship = 'intersects'
+      q.outFields = ['*']
+      q.returnGeometry = true
+      const res = await clonedLayer.queryFeatures(q)
+
+      if (clickHighlight) {
+        ugmLayer.remove(clickHighlight)
+        clickHighlight = null
+      }
+
+      if (!res.features.length) {
+        onIdentify(null)
+        return
+      }
+
+      const feat = res.features[0]
+      if (feat.geometry) {
+        clickHighlight = new Graphic({
+          geometry: feat.geometry,
+          symbol:
+            feat.geometry.type === 'polygon'
+              ? new SimpleFillSymbol({
+                  color: [34, 211, 238, 0.14],
+                  outline: { color: [34, 211, 238, 1], width: 2.6 },
+                })
+              : new SimpleMarkerSymbol({
+                  style: 'circle',
+                  color: [34, 211, 238, 0.9],
+                  size: 11,
+                  outline: { color: [15, 23, 42, 1], width: 2 },
+                }),
+        })
+        ugmLayer.add(clickHighlight)
+      }
+
+      const attrs = (feat.attributes || {}) as Record<string, unknown>
+      const leg = resolveLegendFromRenderer(clonedLayer, attrs)
+      const sum = summarizeAttributes(attrs, target.title, leg.legendLabel)
+      const skipKeys = ['objectid', 'fid', 'gid', 'globalid', 'shape_length', 'shape_area', 'st_area', 'st_length']
+      const allCleanAttrs = Object.entries(attrs)
+        .filter(
+          ([k, v]) =>
+            v !== null &&
+            v !== undefined &&
+            String(v).trim() !== '' &&
+            !skipKeys.some((s) => k.toLowerCase().includes(s))
+        )
+        .slice(0, 12)
+        .map(([key, v]) => ({ key, value: String(v).trim() }))
+
+      onIdentify({
+        layerName: target.title,
+        classLabel: sum.resolvedClassLabel || leg.legendLabel || target.title,
+        legendColor: leg.legendColor,
+        legendOutlineColor: leg.legendOutlineColor,
+        attributes: allCleanAttrs,
+      })
+    } catch {
+      onIdentify(null)
+    }
+  })
+
+  return {
+    zoomIn: async () => {
+      const z = inlineView.zoom || 16
+      await inlineView.goTo({ zoom: Math.min(20, z + 1.2) }, { animate: true })
+    },
+    zoomOut: async () => {
+      const z = inlineView.zoom || 16
+      await inlineView.goTo({ zoom: Math.max(8, z - 1.2) }, { animate: true })
+    },
+    centerUgm,
+    fitLayer: async () => {
+      try {
+        if (fitHighlight) {
+          ugmLayer.remove(fitHighlight)
+          fitHighlight = null
+        }
+        const q = clonedLayer.createQuery()
+        q.geometry = geom
+        q.spatialRelationship = 'intersects'
+        q.returnGeometry = true
+        q.outFields = []
+        const res = await clonedLayer.queryFeatures(q)
+        const fGeom = res.features[0]?.geometry
+        if (fGeom && fGeom.extent) {
+          fitHighlight = new Graphic({
+            geometry: fGeom,
+            symbol: new SimpleFillSymbol({
+              color: [34, 211, 238, 0.06],
+              outline: { color: [34, 211, 238, 1], width: 2.6 },
+            }),
+          })
+          ugmLayer.add(fitHighlight)
+          const ext = geom.extent ? fGeom.extent.union(geom.extent) : fGeom.extent
+          await inlineView.goTo(ext.expand(1.25), { animate: true })
+          return
+        }
+      } catch {
+        // fallback zoom out
+      }
+      const z = inlineView.zoom || 15
+      await inlineView.goTo({ zoom: Math.max(9, z - 2.5) }, { animate: true })
+    },
+    setIdentifyActive: (active: boolean) => {
+      identifyActive = active
+      if (!active && clickHighlight) {
+        ugmLayer.remove(clickHighlight)
+        clickHighlight = null
+      }
+    },
+    captureScreenshot: async (infToStamp: InterferenceResult) => {
+      if (clickHighlight) {
+        ugmLayer.remove(clickHighlight)
+        clickHighlight = null
+      }
+      await waitForLayerRender(inlineView, clonedLayer)
+      const shot = await inlineView.takeScreenshot({
+        format: 'jpg',
+        quality: 88,
+        width: 1080,
+        height: 660,
+      })
+      return await compositeLegendCard(shot.dataUrl, infToStamp)
+    },
+    destroy: () => {
+      try {
+        clickHandle.remove()
+      } catch {
+        // ignore
+      }
+      try {
+        inlineView.destroy()
+      } catch {
+        // ignore
+      }
+    },
   }
 }
