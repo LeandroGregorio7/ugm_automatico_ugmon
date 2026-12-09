@@ -44,6 +44,8 @@ import {
   DEFAULT_PORTAL_SETTINGS,
   captureNativeLayerMaps,
   createUgmMapRuntime,
+  isolateInterferenceLayerLive,
+  recaptureInterferenceDynamic,
   recaptureSingleInterferenceMap,
   recaptureSituationMapOnly,
   runSpatialInterference,
@@ -2825,7 +2827,109 @@ export default function App() {
                                   {inf.findingText}
                                 </span>
                               </div>
-                              <div className="flex items-center gap-1 shrink-0 font-normal">
+                              <div className="flex flex-wrap items-center gap-1 shrink-0 font-normal">
+                                <button
+                                  disabled={!!busyMessage}
+                                  onClick={async () => {
+                                    if (!runtimeRef.current || !activeItem) return
+                                    const ok = await isolateInterferenceLayerLive(runtimeRef.current, activeItem, inf)
+                                    if (ok) {
+                                      notify(`Camada "${inf.layerName}" aberta ao vivo no mapa à esquerda — arraste/dê zoom e clique em "Usar Vista Atual".`)
+                                    }
+                                  }}
+                                  className="px-1.5 py-0.5 rounded bg-sky-100 hover:bg-sky-200 border border-sky-400 text-[9px] text-[#0F3D5E] font-semibold"
+                                  title="Ativa só esta camada ao vivo no mapa à esquerda para você mover e dar zoom livremente"
+                                >
+                                  Ver ao Vivo
+                                </button>
+                                <button
+                                  disabled={!!busyMessage}
+                                  onClick={async () => {
+                                    if (!runtimeRef.current || !activeItem) return
+                                    isCapturingRef.current = true
+                                    setBusyMessage(`Afastando zoom em ${inf.layerName}...`)
+                                    try {
+                                      const newUrl = await recaptureInterferenceDynamic(
+                                        runtimeRef.current,
+                                        activeItem,
+                                        inf,
+                                        'zoom-out'
+                                      )
+                                      updateActiveItem((it) => ({
+                                        ...it,
+                                        interferences: it.interferences.map((x) =>
+                                          x.id === inf.id ? { ...x, mapImageDataUrl: newUrl } : x
+                                        ),
+                                      }))
+                                    } finally {
+                                      isCapturingRef.current = false
+                                      setBusyMessage('')
+                                    }
+                                  }}
+                                  className="px-1.5 py-0.5 rounded bg-white/90 hover:bg-white border border-slate-400 text-[9px] text-slate-800 font-semibold"
+                                  title="Afastar zoom desta camada e atualizar captura"
+                                >
+                                  − Zoom
+                                </button>
+                                <button
+                                  disabled={!!busyMessage}
+                                  onClick={async () => {
+                                    if (!runtimeRef.current || !activeItem) return
+                                    isCapturingRef.current = true
+                                    setBusyMessage(`Aproximando zoom em ${inf.layerName}...`)
+                                    try {
+                                      const newUrl = await recaptureInterferenceDynamic(
+                                        runtimeRef.current,
+                                        activeItem,
+                                        inf,
+                                        'zoom-in'
+                                      )
+                                      updateActiveItem((it) => ({
+                                        ...it,
+                                        interferences: it.interferences.map((x) =>
+                                          x.id === inf.id ? { ...x, mapImageDataUrl: newUrl } : x
+                                        ),
+                                      }))
+                                    } finally {
+                                      isCapturingRef.current = false
+                                      setBusyMessage('')
+                                    }
+                                  }}
+                                  className="px-1.5 py-0.5 rounded bg-white/90 hover:bg-white border border-slate-400 text-[9px] text-slate-800 font-semibold"
+                                  title="Aproximar zoom desta camada e atualizar captura"
+                                >
+                                  + Zoom
+                                </button>
+                                <button
+                                  disabled={!!busyMessage}
+                                  onClick={async () => {
+                                    if (!runtimeRef.current || !activeItem) return
+                                    isCapturingRef.current = true
+                                    setBusyMessage(`Enquadrando poligonal inteira de ${inf.layerName}...`)
+                                    try {
+                                      const newUrl = await recaptureInterferenceDynamic(
+                                        runtimeRef.current,
+                                        activeItem,
+                                        inf,
+                                        'fit-layer'
+                                      )
+                                      updateActiveItem((it) => ({
+                                        ...it,
+                                        interferences: it.interferences.map((x) =>
+                                          x.id === inf.id ? { ...x, mapImageDataUrl: newUrl } : x
+                                        ),
+                                      }))
+                                      notify(`Poligonal inteira de "${inf.layerName}" enquadrada!`)
+                                    } finally {
+                                      isCapturingRef.current = false
+                                      setBusyMessage('')
+                                    }
+                                  }}
+                                  className="px-1.5 py-0.5 rounded bg-amber-100 hover:bg-amber-200 border border-amber-400 text-[9px] text-amber-950 font-semibold"
+                                  title="Afasta automaticamente para mostrar a poligonal inteira da camada (ex.: Ação Judicial, ARIS, APA)"
+                                >
+                                  Enquadrar Camada
+                                </button>
                                 <button
                                   disabled={!!busyMessage}
                                   onClick={async () => {
@@ -2850,8 +2954,8 @@ export default function App() {
                                       setBusyMessage('')
                                     }
                                   }}
-                                  className="px-1.5 py-0.5 rounded bg-white/85 hover:bg-white border border-slate-400 text-[9px] text-[#0F3D5E] font-semibold"
-                                  title="Mova/dê zoom no WebMap à esquerda e clique aqui para recapturar só este mapa"
+                                  className="px-1.5 py-0.5 rounded bg-white/90 hover:bg-white border border-slate-400 text-[9px] text-[#0F3D5E] font-semibold"
+                                  title="Captura a vista exata que você enquadrou no mapa à esquerda"
                                 >
                                   Usar Vista Atual
                                 </button>
