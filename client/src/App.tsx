@@ -45,11 +45,15 @@ import {
   captureNativeLayerMaps,
   createUgmMapRuntime,
   isolateInterferenceLayerLive,
+  mountInlineInterferenceMap,
   recaptureInterferenceDynamic,
   recaptureSingleInterferenceMap,
   recaptureSituationMapOnly,
+  refreshInterferenceClasses,
   runSpatialInterference,
   showQueueOnArcGISView,
+  type IdentifiedFeatureInfo,
+  type InlineInterferenceController,
   type UgmMapRuntime,
 } from '@/lib/arcgis-ugm'
 import {
@@ -85,6 +89,7 @@ import {
 import {
   sortInterferencesOfficial,
   type InterferenceGroup,
+  type InterferenceResult,
   PortalSettings,
   SimpleGeoJSONFeature,
   UgmQueueItem,
@@ -103,6 +108,242 @@ function loadSavedSettings(): PortalSettings {
     // ignore storage errors
   }
   return DEFAULT_PORTAL_SETTINGS
+}
+
+
+function InlineInterferenceMapFrame({
+  runtime,
+  item,
+  inf,
+  onSaveCapture,
+  onClose,
+}: {
+  runtime: UgmMapRuntime
+  item: UgmQueueItem
+  inf: InterferenceResult
+  onSaveCapture: (dataUrl: string, refreshed?: Partial<InterferenceResult> | null) => void
+  onClose: () => void
+}) {
+  const hostRef = useRef<HTMLDivElement | null>(null)
+  const ctrlRef = useRef<InlineInterferenceController | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
+  const [identifyOn, setIdentifyOn] = useState(true)
+  const [identified, setIdentified] = useState<IdentifiedFeatureInfo | null>(null)
+  const [errMsg, setErrMsg] = useState('')
+
+  useEffect(() => {
+    let alive = true
+    let localCtrl: InlineInterferenceController | null = null
+    setLoading(true)
+    setErrMsg('')
+    setIdentified(null)
+
+    const init = async () => {
+      if (!hostRef.current) return
+      try {
+        const ctrl = await mountInlineInterferenceMap(
+          hostRef.current,
+          runtime,
+          item,
+          inf,
+          (info) => {
+            if (alive) setIdentified(info)
+          }
+        )
+        if (!alive) {
+          ctrl?.destroy()
+          return
+        }
+        if (!ctrl) {
+          setErrMsg('Camada não encontrada no WebMap atual.')
+          setLoading(false)
+          return
+        }
+        localCtrl = ctrl
+        ctrlRef.current = ctrl
+        ctrl.setIdentifyActive(true)
+        setLoading(false)
+      } catch (e) {
+        if (alive) {
+          setErrMsg(e instanceof Error ? e.message : 'Erro ao abrir mapa interativo.')
+          setLoading(false)
+        }
+      }
+    }
+    init()
+
+    return () => {
+      alive = false
+      ctrlRef.current = null
+      localCtrl?.destroy()
+    }
+  }, [runtime, item.id, inf.id, inf.layerId])
+
+  useEffect(() => {
+    ctrlRef.current?.setIdentifyActive(identifyOn)
+    if (!identifyOn) setIdentified(null)
+  }, [identifyOn])
+
+  const handleSave = async () => {
+    if (!ctrlRef.current || saving) return
+    setSaving(true)
+    try {
+      // Automatically refresh multi-class proportions & legible legend if live layer has >1 class
+      const refreshed = await refreshInterferenceClasses(runtime, item, inf)
+      const shouldApplyClasses =
+        refreshed &&
+        ((refreshed.legendItems?.length || 0) >= 2 || (inf.legendItems?.length || 0) <= 1)
+      const infToStamp: InterferenceResult = shouldApplyClasses
+        ? { ...inf, ...refreshed }
+        : inf
+      const dataUrl = await ctrlRef.current.captureScreenshot(infToStamp)
+      onSaveCapture(dataUrl, shouldApplyClasses ? refreshed : null)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <div className="relative w-full h-full bg-slate-900 select-none">
+      <div ref={hostRef} className="w-full h-full" />
+
+      {loading && (
+        <div className="absolute inset-0 bg-slate-900/75 text-white flex items-center justify-center text-xs font-medium z-20">
+          Carregando camada interativa ({inf.layerName})...
+        </div>
+      )}
+
+      {errMsg && (
+        <div className="absolute inset-0 bg-slate-900/85 text-rose-200 flex flex-col items-center justify-center gap-2 p-4 text-xs z-20">
+          <span>{errMsg}</span>
+          <button
+            onClick={onClose}
+            className="px-2.5 py-1 rounded bg-white text-slate-900 font-semibold text-[11px]"
+          >
+            Voltar à imagem
+          </button>
+        </div>
+      )}
+
+      {/* Top-left interactive navigation + identify toolbar */}
+      {!loading && !errMsg && (
+        <div className="absolute top-2 left-2 z-10 flex flex-wrap items-center gap-1 bg-slate-900/85 backdrop-blur-sm p-1 rounded shadow-md border border-slate-700">
+          <button
+            onClick={() => ctrlRef.current?.zoomIn()}
+            className="px-2 py-0.5 rounded bg-white/95 hover:bg-white text-slate-900 text-[10px] font-bold"
+            title="Aproximar zoom (também funciona com a roda do mouse)"
+          >
+            + Zoom
+          </button>
+          <button
+            onClick={() => ctrlRef.current?.zoomOut()}
+            className="px-2 py-0.5 rounded bg-white/95 hover:bg-white text-slate-900 text-[10px] font-bold"
+            title="Afastar zoom (também funciona com a roda do mouse)"
+          >
+            − Zoom
+          </button>
+          <button
+            onClick={() => ctrlRef.current?.centerUgm()}
+            className="px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-white text-[10px] font-semibold"
+            title="Centralizar na poligonal da UGM"
+          >
+            UGM
+          </button>
+          <button
+            onClick={() => ctrlRef.current?.fitLayer()}
+            className="px-2 py-0.5 rounded bg-amber-400 hover:bg-amber-300 text-slate-950 text-[10px] font-bold"
+            title="Enquadrar poligonal inteira da camada"
+          >
+            Enquadrar Camada
+          </button>
+          <button
+            onClick={() => setIdentifyOn((v) => !v)}
+            className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
+              identifyOn
+                ? 'bg-cyan-500 text-slate-950 border-cyan-300'
+                : 'bg-slate-800 text-slate-200 border-slate-600 hover:bg-slate-700'
+            }`}
+            title="Ativar/desativar ferramenta de identificação ao clicar no mapa"
+          >
+            ⓘ Identificar {identifyOn ? 'ON' : 'OFF'}
+          </button>
+        </div>
+      )}
+
+      {/* Top-right floating Identify Inspector card */}
+      {identified && (
+        <div className="absolute top-2 right-2 z-20 w-[265px] max-h-[78%] overflow-y-auto bg-white/97 border border-slate-400 rounded shadow-xl text-[10px] text-slate-900">
+          <div className="bg-[#0F3D5E] text-white px-2 py-1 font-bold flex items-center justify-between gap-1 sticky top-0">
+            <span className="truncate">ⓘ Identificação — {identified.layerName}</span>
+            <button
+              onClick={() => setIdentified(null)}
+              className="px-1 rounded hover:bg-white/20 font-bold"
+              title="Fechar identificação"
+            >
+              ×
+            </button>
+          </div>
+          <div className="p-2 space-y-1.5">
+            <div className="flex items-start gap-1.5 pb-1 border-b border-slate-200">
+              <span
+                className="inline-block w-4 h-3 shrink-0 mt-0.5 border"
+                style={{
+                  backgroundColor:
+                    identified.legendColor && identified.legendColor !== 'transparent'
+                      ? identified.legendColor
+                      : '#FFFFFF',
+                  borderColor: identified.legendOutlineColor || '#0F3D5E',
+                }}
+              />
+              <span className="font-bold text-[#0F3D5E] leading-tight">
+                {identified.classLabel}
+              </span>
+            </div>
+            {identified.attributes.length > 0 ? (
+              <div className="space-y-0.5">
+                {identified.attributes.map((a, i) => (
+                  <div key={i} className="grid grid-cols-[88px_1fr] gap-1 leading-tight">
+                    <span className="font-semibold text-slate-600 truncate" title={a.key}>
+                      {a.key}:
+                    </span>
+                    <span className="text-slate-900 break-words">{a.value}</span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="text-slate-500 italic">Sem atributos adicionais nesta feição.</div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Bottom hint + Save / Close actions */}
+      {!loading && !errMsg && (
+        <div className="absolute bottom-2 left-2 right-2 z-10 flex flex-wrap items-center justify-between gap-1.5 pointer-events-none">
+          <span className="px-2 py-0.5 rounded bg-slate-900/80 text-slate-100 text-[9px] pointer-events-auto">
+            Arraste para mover • Roda do mouse para zoom • {identifyOn ? 'Clique em qualquer área para identificar' : 'Identificação pausada'}
+          </span>
+          <div className="flex items-center gap-1 pointer-events-auto">
+            <button
+              disabled={saving}
+              onClick={handleSave}
+              className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-bold shadow"
+            >
+              {saving ? 'Salvando captura...' : '✓ Salvar Captura no Relatório'}
+            </button>
+            <button
+              disabled={saving}
+              onClick={onClose}
+              className="px-2 py-1 rounded bg-slate-800/90 hover:bg-slate-700 text-white text-[10px] font-semibold border border-slate-600"
+            >
+              Fechar
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  )
 }
 
 export default function App() {
@@ -166,6 +407,7 @@ export default function App() {
   >([])
   const [polyUgmMap, setPolyUgmMap] = useState<Record<number, string>>({})
   const [inspectorIdx, setInspectorIdx] = useState<number | null>(null)
+  const [activeInteractiveInfId, setActiveInteractiveInfId] = useState<string | null>(null)
   const [mapEditorTarget, setMapEditorTarget] = useState<
     { kind: 'situation' } | { kind: 'interference'; infId: string } | null
   >(null)
@@ -2829,6 +3071,61 @@ export default function App() {
                               </div>
                               <div className="flex flex-wrap items-center gap-1 shrink-0 font-normal">
                                 <button
+                                  disabled={!!busyMessage || mapStatus !== 'ready'}
+                                  onClick={() =>
+                                    setActiveInteractiveInfId((cur) => (cur === inf.id ? null : inf.id))
+                                  }
+                                  className={`px-1.5 py-0.5 rounded border text-[9px] font-bold ${
+                                    activeInteractiveInfId === inf.id
+                                      ? 'bg-indigo-700 text-white border-indigo-900'
+                                      : 'bg-indigo-100 hover:bg-indigo-200 text-indigo-950 border-indigo-400'
+                                  }`}
+                                  title="Abrir mapa interativo direto neste quadro (mover, dar zoom e ferramenta de identificação)"
+                                >
+                                  {activeInteractiveInfId === inf.id ? 'Fechar Interativo' : 'Mapa Interativo'}
+                                </button>
+                                <button
+                                  disabled={!!busyMessage || mapStatus !== 'ready'}
+                                  onClick={async () => {
+                                    if (!runtimeRef.current || !activeItem) return
+                                    isCapturingRef.current = true
+                                    setBusyMessage(`Recalculando classes/proporções de ${inf.layerName}...`)
+                                    try {
+                                      const refreshed = await refreshInterferenceClasses(
+                                        runtimeRef.current,
+                                        activeItem,
+                                        inf
+                                      )
+                                      if (!refreshed) {
+                                        notify(`Não foi possível atualizar classes de "${inf.layerName}".`)
+                                        return
+                                      }
+                                      const mergedInf: InterferenceResult = { ...inf, ...refreshed }
+                                      const newUrl = await recaptureSingleInterferenceMap(
+                                        runtimeRef.current,
+                                        activeItem,
+                                        mergedInf
+                                      )
+                                      updateActiveItem((it) => ({
+                                        ...it,
+                                        interferences: it.interferences.map((x) =>
+                                          x.id === inf.id
+                                            ? { ...x, ...refreshed, mapImageDataUrl: newUrl }
+                                            : x
+                                        ),
+                                      }))
+                                      notify(`Classes, proporções e legenda de "${inf.layerName}" atualizadas!`)
+                                    } finally {
+                                      isCapturingRef.current = false
+                                      setBusyMessage('')
+                                    }
+                                  }}
+                                  className="px-1.5 py-0.5 rounded bg-violet-100 hover:bg-violet-200 border border-violet-400 text-[9px] text-violet-950 font-semibold"
+                                  title="Recalcula todas as classes sobrepostas (maior e menor proporção) e atualiza a legenda"
+                                >
+                                  Atualizar Classes
+                                </button>
+                                <button
                                   disabled={!!busyMessage}
                                   onClick={async () => {
                                     if (!runtimeRef.current || !activeItem) return
@@ -2985,8 +3282,31 @@ export default function App() {
                               </div>
                             </div>
                             <div className="p-2">
-                              <div className="aspect-[1080/660] w-full bg-slate-100 border border-slate-300 flex items-center justify-center overflow-hidden">
-                                {inf.mapImageDataUrl ? (
+                              <div className="aspect-[1080/660] w-full bg-slate-100 border border-slate-300 flex items-center justify-center overflow-hidden relative">
+                                {activeInteractiveInfId === inf.id && runtimeRef.current && activeItem ? (
+                                  <InlineInterferenceMapFrame
+                                    runtime={runtimeRef.current}
+                                    item={activeItem}
+                                    inf={inf}
+                                    onSaveCapture={(newUrl, refreshed) => {
+                                      updateActiveItem((it) => ({
+                                        ...it,
+                                        interferences: it.interferences.map((x) =>
+                                          x.id === inf.id
+                                            ? {
+                                                ...x,
+                                                ...(refreshed || {}),
+                                                mapImageDataUrl: newUrl,
+                                              }
+                                            : x
+                                        ),
+                                      }))
+                                      setActiveInteractiveInfId(null)
+                                      notify(`Captura interativa de "${inf.layerName}" salva no relatório!`)
+                                    }}
+                                    onClose={() => setActiveInteractiveInfId(null)}
+                                  />
+                                ) : inf.mapImageDataUrl ? (
                                   <img
                                     src={inf.mapImageDataUrl}
                                     alt={inf.layerName}
