@@ -1436,3 +1436,160 @@ export async function recaptureSingleInterferenceMap(
     })
   }
 }
+
+
+/**
+ * Isolates a single interference layer LIVE on the interactive ArcGIS WebMap on the left
+ * so the user can freely drag, pan, and zoom with the mouse wheel seeing that exact layer!
+ */
+export async function isolateInterferenceLayerLive(
+  runtime: UgmMapRuntime,
+  item: UgmQueueItem,
+  inf: InterferenceResult
+): Promise<boolean> {
+  const { view, webMap, operationalLayers } = runtime
+  const target = operationalLayers.find((op) => op.id === inf.layerId)
+  if (!target) return false
+
+  webMap.layers.forEach((l) => {
+    if (l.id === 'ugm-aoi-layer') return
+    l.visible = false
+  })
+  operationalLayers.forEach((op) => {
+    op.layer.visible = false
+    op.parents.forEach((p) => {
+      p.visible = false
+    })
+  })
+
+  const geom = geojsonToArcGISGeometry(item.feature)
+  runtime.aoiLayer.removeAll()
+  runtime.aoiLayer.add(
+    new Graphic({
+      geometry: geom,
+      symbol: geom.type === 'point' ? AOI_POINT_SYMBOL : AOI_POLY_SYMBOL,
+    })
+  )
+  const refG = buildRefPointGraphic(item.feature, true)
+  if (refG) runtime.aoiLayer.add(refG)
+
+  target.parents.forEach((p) => {
+    p.visible = true
+  })
+  target.layer.minScale = 0
+  target.layer.maxScale = 0
+  target.layer.visible = true
+
+  // Center on the UGM if currently far away
+  try {
+    if (geom.extent) {
+      await view.goTo({ target: geom.extent.center, zoom: Math.min(view.zoom || 16, 16) }, { animate: true })
+    } else if (geom.type === 'point') {
+      await view.goTo({ target: geom, zoom: Math.min(view.zoom || 16, 16) }, { animate: true })
+    }
+  } catch {
+    // ignore
+  }
+  return true
+}
+
+/**
+ * Dynamic zoom & full-layer framing for ANY interference card:
+ * - 'zoom-out': zooms out 1.5 levels on that layer and recaptures immediately
+ * - 'zoom-in': zooms in 1.5 levels on that layer and recaptures immediately
+ * - 'fit-layer': queries the intersected feature's full polygon, outlines it in cyan, zooms out to show the ENTIRE polygon + UGM, and recaptures!
+ */
+export async function recaptureInterferenceDynamic(
+  runtime: UgmMapRuntime,
+  item: UgmQueueItem,
+  inf: InterferenceResult,
+  mode: 'zoom-out' | 'zoom-in' | 'fit-layer'
+): Promise<string> {
+  const { view, webMap, operationalLayers } = runtime
+  const target = operationalLayers.find((op) => op.id === inf.layerId)
+  if (!target) return inf.mapImageDataUrl
+
+  const savedVisibility = new Map<Layer, boolean>()
+  webMap.layers.forEach((l) => {
+    if (l.id === 'ugm-aoi-layer') return
+    savedVisibility.set(l, l.visible)
+    l.visible = false
+  })
+  operationalLayers.forEach((op) => {
+    savedVisibility.set(op.layer, op.layer.visible)
+    op.layer.visible = false
+    op.parents.forEach((p) => {
+      if (!savedVisibility.has(p)) savedVisibility.set(p, p.visible)
+      p.visible = false
+    })
+  })
+
+  const prevLabelsVisible = target.layer.labelsVisible
+  const prevMinScale = target.layer.minScale
+  const prevMaxScale = target.layer.maxScale
+  let highlightGraphic: Graphic | null = null
+
+  try {
+    const geom = geojsonToArcGISGeometry(item.feature)
+    runtime.aoiLayer.removeAll()
+    runtime.aoiLayer.add(
+      new Graphic({
+        geometry: geom,
+        symbol: geom.type === 'point' ? AOI_POINT_SYMBOL : AOI_POLY_SYMBOL,
+      })
+    )
+    const refG = buildRefPointGraphic(item.feature, true)
+    if (refG) runtime.aoiLayer.add(refG)
+
+    target.parents.forEach((p) => {
+      p.visible = true
+    })
+    target.layer.labelsVisible = false
+    target.layer.minScale = 0
+    target.layer.maxScale = 0
+    target.layer.visible = true
+
+    if (mode === 'fit-layer') {
+      try {
+        const q = target.layer.createQuery()
+        q.geometry = geom
+        q.spatialRelationship = 'intersects'
+        q.returnGeometry = true
+        q.outFields = []
+        const res = await target.layer.queryFeatures(q)
+        const fGeom = res.features[0]?.geometry
+        if (fGeom && fGeom.extent) {
+          highlightGraphic = new Graphic({
+            geometry: fGeom,
+            symbol: new SimpleFillSymbol({
+              color: [34, 211, 238, 0.06],
+              outline: { color: [34, 211, 238, 1], width: 2.8 },
+            }),
+          })
+          runtime.aoiLayer.add(highlightGraphic)
+          const ext = geom.extent ? fGeom.extent.union(geom.extent) : fGeom.extent
+          await view.goTo(ext.expand(1.25), { animate: false })
+        }
+      } catch {
+        const curZ = view.zoom || 15
+        await view.goTo({ zoom: Math.max(9, curZ - 2.5) }, { animate: false })
+      }
+    } else {
+      const curZ = view.zoom || 16
+      const nextZ = mode === 'zoom-out' ? Math.max(8, curZ - 1.5) : Math.min(20, curZ + 1.5)
+      await view.goTo({ zoom: nextZ }, { animate: false })
+    }
+
+    await waitForLayerRender(view, target.layer)
+    const shot = await view.takeScreenshot({ format: 'jpg', quality: 88, width: 1080, height: 660 })
+    return await compositeLegendCard(shot.dataUrl, inf)
+  } finally {
+    if (highlightGraphic) runtime.aoiLayer.remove(highlightGraphic)
+    target.layer.labelsVisible = prevLabelsVisible
+    target.layer.minScale = prevMinScale
+    target.layer.maxScale = prevMaxScale
+    savedVisibility.forEach((vis, layer) => {
+      layer.visible = vis
+    })
+  }
+}
