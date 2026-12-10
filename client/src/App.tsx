@@ -65,6 +65,7 @@ import {
   uid,
   utm23sToLatLon,
 } from '@/lib/geo-utils'
+import { detectBuildingsWithMobileSam } from '@/lib/mobilesam-onnx'
 import {
   DEFAULT_DETECTION_OPTIONS,
   analyzeConfidenceProfile,
@@ -1218,8 +1219,8 @@ export default function App() {
       let refPolygons: Awaited<ReturnType<typeof detectBuildingsInImage>>['polygons'] | undefined
       for (let i = 0; i < sortedImgs.length; i++) {
         const img = sortedImgs[i]
-        setBusyMessage(`Analisando edificações — Ano ${img.year} (${i + 1}/${sortedImgs.length})...`)
-        const res = await detectBuildingsInImage(img.dataUrl, img.year, {
+        setBusyMessage(`MobileSAM Auto — Ano ${img.year} (${i + 1}/${sortedImgs.length})...`)
+        const detOpts = {
           minConfidence: confToUse,
           minAreaPx: areaToUse,
           maxAreaPx: DEFAULT_DETECTION_OPTIONS.maxAreaPx,
@@ -1229,7 +1230,16 @@ export default function App() {
           borderColor: borderMaskColor,
           referencePolygons: refPolygons,
           singlePolygonMode: sortedImgs.every((im) => im.label.startsWith('UGM_')),
-        })
+        }
+        let res: Awaited<ReturnType<typeof detectBuildingsInImage>>
+        try {
+          res = await detectBuildingsWithMobileSam(img.dataUrl, img.year, detOpts, (msg) =>
+            setBusyMessage(`[${i + 1}/${sortedImgs.length}] ${msg}`)
+          )
+        } catch (samErr) {
+          addLog(`MobileSAM indisponível no automático (${samErr instanceof Error ? samErr.message : String(samErr)}); usando fallback espectral.`)
+          res = await detectBuildingsInImage(img.dataUrl, img.year, detOpts)
+        }
         if (!refPolygons && res.polygons.length > 0) refPolygons = res.polygons
         rawPerImg.push({ img, buildings: res.buildings, polygons: res.polygons })
         const parsedYear = parseInt(img.year, 10)
@@ -1379,7 +1389,7 @@ export default function App() {
       for (const img of sortedImgs) {
         const masterSrc = img.fullDataUrl || img.dataUrl
         const croppedRaw = await cropDataUrlByViewport(masterSrc, vp)
-        const res = await detectBuildingsInImage(croppedRaw, img.year, {
+        const syncOpts = {
           ...DEFAULT_DETECTION_OPTIONS,
           minConfidence: detectMinConf,
           minAreaPx: detectMinArea,
@@ -1389,7 +1399,15 @@ export default function App() {
           borderColor: chosenBorder,
           referencePolygons: refPolygons,
           singlePolygonMode: true,
-        })
+        }
+        let res: Awaited<ReturnType<typeof detectBuildingsInImage>>
+        try {
+          res = await detectBuildingsWithMobileSam(croppedRaw, img.year, syncOpts, (msg) =>
+            setBusyMessage(`Sincronizando ${img.year}: ${msg}`)
+          )
+        } catch {
+          res = await detectBuildingsInImage(croppedRaw, img.year, syncOpts)
+        }
         if (!refPolygons && res.polygons.length > 0) refPolygons = res.polygons
         perYearResults.push({ img, croppedRaw, buildings: res.buildings, polygons: res.polygons })
       }
