@@ -454,6 +454,9 @@ export async function buildPdfBlob(item: UgmQueueItem, logoUrl: string): Promise
   }
 
   // PAGE 1
+  // Fundo azulado #BDD7EE no cabeçalho superior (Logo + Título + Data/Processo SEI) e linha de Endereço — idêntico ao Word
+  doc.setFillColor(189, 215, 238)
+  doc.rect(m, m, pageW - 2 * m, 25, 'F')
   doc.setDrawColor(15, 23, 42)
   doc.setLineWidth(0.35)
   doc.rect(m, m, pageW - 2 * m, pageH - 2 * m - 4)
@@ -806,6 +809,9 @@ export async function buildAllReportPngPages(
   {
     const { c, ctx } = makePageCanvas()
     const headerH = 160
+    ctx.fillStyle = '#BDD7EE'
+    ctx.fillRect(m, m, w, headerH)
+    ctx.strokeStyle = '#0F172A'
     ctx.beginPath()
     ctx.moveTo(m, m + 112)
     ctx.lineTo(m + w, m + 112)
