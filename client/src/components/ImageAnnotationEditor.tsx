@@ -742,9 +742,18 @@ export default function ImageAnnotationEditor({
   const handleZoomChange = (nextZoom: number) => {
     const clamped = Math.max(100, Math.min(1000, Math.round(nextZoom)))
     const container = scrollContainerRef.current
-    const canvas = canvasRef.current
-    if (!container || !canvas) {
+    if (!container) {
       setZoom(clamped)
+      return
+    }
+    if (clamped <= 100) {
+      setZoom(100)
+      requestAnimationFrame(() => {
+        const c = scrollContainerRef.current
+        if (!c) return
+        c.scrollLeft = 0
+        c.scrollTop = 0
+      })
       return
     }
     const prevScrollW = Math.max(1, container.scrollWidth)
@@ -1438,31 +1447,40 @@ export default function ImageAnnotationEditor({
             </div>
           </div>
         ) : (
-        <div ref={scrollContainerRef} className="flex-1 overflow-auto bg-slate-900 p-3 flex items-start justify-center">
-          <canvas
-            ref={canvasRef}
-            width={imgSize.w}
-            height={imgSize.h}
-            onMouseDown={handleMouseDown}
-            onMouseMove={handleMouseMove}
-            onMouseUp={handleMouseUp}
-            onDoubleClick={() => {
-              if (tool === 'polygon') finishPolygon()
-            }}
+        <div ref={scrollContainerRef} className="flex-1 overflow-auto bg-slate-900 p-3">
+          <div
             style={{
-              width: zoom === 100 ? 'auto' : `${zoom}%`,
-              height: zoom === 100 ? 'auto' : undefined,
-              maxWidth: zoom === 100 ? '100%' : 'none',
-              maxHeight: zoom === 100 ? '100%' : 'none',
-              cursor:
-                tool === 'eraser'
-                  ? 'pointer'
-                  : tool === 'text'
-                  ? 'text'
-                  : 'crosshair',
+              margin: '0 auto',
+              width: zoom === 100 ? 'fit-content' : `${Math.round(imgSize.w * (zoom / 100))}px`,
+              height: zoom === 100 ? 'fit-content' : `${Math.round(imgSize.h * (zoom / 100))}px`,
             }}
-            className="rounded shadow-lg border border-slate-700 bg-black"
-          />
+          >
+            <canvas
+              ref={canvasRef}
+              width={imgSize.w}
+              height={imgSize.h}
+              onMouseDown={handleMouseDown}
+              onMouseMove={handleMouseMove}
+              onMouseUp={handleMouseUp}
+              onDoubleClick={() => {
+                if (tool === 'polygon') finishPolygon()
+              }}
+              style={{
+                display: 'block',
+                width: zoom === 100 ? 'auto' : `${Math.round(imgSize.w * (zoom / 100))}px`,
+                height: zoom === 100 ? 'auto' : `${Math.round(imgSize.h * (zoom / 100))}px`,
+                maxWidth: zoom === 100 ? '100%' : 'none',
+                maxHeight: zoom === 100 ? 'calc(94vh - 200px)' : 'none',
+                cursor:
+                  tool === 'eraser'
+                    ? 'pointer'
+                    : tool === 'text'
+                    ? 'text'
+                    : 'crosshair',
+              }}
+              className="rounded shadow-lg border border-slate-700 bg-black"
+            />
+          </div>
         </div>
         )}
 
