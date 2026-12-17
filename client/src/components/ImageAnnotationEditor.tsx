@@ -739,6 +739,27 @@ export default function ImageAnnotationEditor({
     }
   }
 
+  const handleZoomChange = (nextZoom: number) => {
+    const clamped = Math.max(100, Math.min(1000, Math.round(nextZoom)))
+    const container = scrollContainerRef.current
+    const canvas = canvasRef.current
+    if (!container || !canvas) {
+      setZoom(clamped)
+      return
+    }
+    const prevScrollW = Math.max(1, container.scrollWidth)
+    const prevScrollH = Math.max(1, container.scrollHeight)
+    const centerRatioX = (container.scrollLeft + container.clientWidth / 2) / prevScrollW
+    const centerRatioY = (container.scrollTop + container.clientHeight / 2) / prevScrollH
+    setZoom(clamped)
+    requestAnimationFrame(() => {
+      const c = scrollContainerRef.current
+      if (!c) return
+      c.scrollLeft = Math.max(0, centerRatioX * c.scrollWidth - c.clientWidth / 2)
+      c.scrollTop = Math.max(0, centerRatioY * c.scrollHeight - c.clientHeight / 2)
+    })
+  }
+
   const getVisibleEditViewport = (): CropViewport => {
     const container = scrollContainerRef.current
     const canvas = canvasRef.current
@@ -1068,17 +1089,37 @@ export default function ImageAnnotationEditor({
                 {framingMode ? 'Voltar para Edição' : 'Enquadrar / Mover Área'}
               </button>
             )}
-            {!framingMode && [100, 150, 200, 300].map((z) => (
-              <button
-                key={z}
-                onClick={() => setZoom(z)}
-                className={`px-2 py-0.5 rounded text-[11px] font-semibold ${
-                  zoom === z ? 'bg-[#0079C1] text-white' : 'bg-white/10 hover:bg-white/20'
-                }`}
-              >
-                {z}%
-              </button>
-            ))}
+            {!framingMode && (
+              <div className="inline-flex items-center gap-0.5 bg-white/10 rounded px-1 py-0.5">
+                <button
+                  onClick={() => handleZoomChange(Math.max(100, zoom - (zoom >= 400 ? 150 : 50)))}
+                  disabled={zoom <= 100}
+                  className="px-1.5 py-0.5 rounded text-[11px] font-bold hover:bg-white/20 disabled:opacity-40"
+                  title="Diminuir zoom"
+                >
+                  −
+                </button>
+                {[100, 200, 300, 500, 750, 1000].map((z) => (
+                  <button
+                    key={z}
+                    onClick={() => handleZoomChange(z)}
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                      zoom === z ? 'bg-[#0079C1] text-white' : 'hover:bg-white/20 text-white/90'
+                    }`}
+                  >
+                    {z}%
+                  </button>
+                ))}
+                <button
+                  onClick={() => handleZoomChange(Math.min(1000, zoom + (zoom >= 300 ? 150 : 50)))}
+                  disabled={zoom >= 1000}
+                  className="px-1.5 py-0.5 rounded text-[11px] font-bold hover:bg-white/20 disabled:opacity-40"
+                  title="Aumentar zoom (até 1000% sem aumentar uso de memória)"
+                >
+                  +
+                </button>
+              </div>
+            )}
             <button
               disabled={!hasPrev}
               onClick={onPrev}
