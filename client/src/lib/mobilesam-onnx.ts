@@ -276,6 +276,79 @@ async function getOrComputeMobileSamEmbedding(
 }
 
 /**
+ * Encodes a single high-res tile crop WITHOUT retaining it in the global cache.
+ * Caller MUST call disposeTensorSafe(entry.embeddingTensor) in a finally block!
+ * Used by multi-tile zoomed-out auto-detection so 4-9 tiles never accumulate WASM RAM.
+ */
+async function computeDisposableMobileSamEmbedding(
+  runtime: MobileSamRuntime,
+  img: HTMLImageElement,
+  roiCrop: RoiCropBox
+): Promise<CachedMobileSamEmbedding> {
+  const origW = img.naturalWidth || img.width || 960
+  const origH = img.naturalHeight || img.height || 600
+  const crop: RoiCropBox = {
+    x0: Math.max(0, Math.min(origW - 16, Math.floor(roiCrop.x0))),
+    y0: Math.max(0, Math.min(origH - 16, Math.floor(roiCrop.y0))),
+    w: Math.max(16, Math.min(origW - Math.max(0, Math.floor(roiCrop.x0)), Math.ceil(roiCrop.w))),
+    h: Math.max(16, Math.min(origH - Math.max(0, Math.floor(roiCrop.y0)), Math.ceil(roiCrop.h))),
+  }
+
+  const SAM_SIZE = 1024
+  const scale = SAM_SIZE / Math.max(crop.w, crop.h)
+  const scaledW = Math.max(1, Math.min(SAM_SIZE, Math.round(crop.w * scale)))
+  const scaledH = Math.max(1, Math.min(SAM_SIZE, Math.round(crop.h * scale)))
+
+  const canvas = document.createElement('canvas')
+  canvas.width = SAM_SIZE
+  canvas.height = SAM_SIZE
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })
+  if (!ctx) throw new Error('Canvas indisponível para MobileSAM.')
+  ctx.fillStyle = '#000000'
+  ctx.fillRect(0, 0, SAM_SIZE, SAM_SIZE)
+  ctx.drawImage(img, crop.x0, crop.y0, crop.w, crop.h, 0, 0, scaledW, scaledH)
+
+  const imgData = ctx.getImageData(0, 0, SAM_SIZE, SAM_SIZE).data
+  const plane = SAM_SIZE * SAM_SIZE
+  const float32Data = new Float32Array(3 * plane)
+
+  for (let y = 0; y < scaledH; y++) {
+    const rowOff = y * SAM_SIZE
+    for (let x = 0; x < scaledW; x++) {
+      const idx = rowOff + x
+      const p4 = idx * 4
+      float32Data[idx] = (imgData[p4] - 123.675) / 58.395
+      float32Data[plane + idx] = (imgData[p4 + 1] - 116.28) / 57.12
+      float32Data[2 * plane + idx] = (imgData[p4 + 2] - 103.53) / 57.375
+    }
+  }
+
+  canvas.width = 1
+  canvas.height = 1
+
+  await yieldToUi()
+  const inputTensor = new runtime.ort.Tensor('float32', float32Data, [1, 3, SAM_SIZE, SAM_SIZE])
+  let embeddingTensor: any
+  try {
+    const results = await runtime.encoderSession.run({ [runtime.encoderInputName]: inputTensor })
+    embeddingTensor = results[runtime.encoderOutputName]
+  } finally {
+    disposeTensorSafe(inputTensor)
+  }
+
+  return {
+    key: 'disposable_tile',
+    origW,
+    origH,
+    crop,
+    scale,
+    scaledW,
+    scaledH,
+    embeddingTensor,
+  }
+}
+
+/**
  * Connected-component flood fill at click point using optional reusable typed arrays
  * (prevents allocating tens of megabytes inside tight loops).
  */
@@ -665,9 +738,29 @@ export async function segmentClickWithMobileSam(
   clickY: number,
   canvasW: number,
   canvasH: number,
-  onStatus?: (msg: string) => void
+  onStatus?: (msg: string) => void,
+  regionViewport?: { x: number; y: number; w: number; h: number }
 ): Promise<{ polygon: Array<{ x: number; y: number }>; score: number; areaPx: number } | null> {
-  const { runtime, entry } = await getOrComputeMobileSamEmbedding(dataUrl, onStatus)
+  let roiCrop: RoiCropBox | undefined
+  let preloadedImg: HTMLImageElement | undefined
+  if (
+    regionViewport &&
+    regionViewport.w > 0.04 &&
+    regionViewport.h > 0.04 &&
+    (regionViewport.w < 0.96 || regionViewport.h < 0.96)
+  ) {
+    preloadedImg = await loadImage(dataUrl)
+    const ow = preloadedImg.naturalWidth || preloadedImg.width || canvasW
+    const oh = preloadedImg.naturalHeight || preloadedImg.height || canvasH
+    // Quantize crop to 2% grid so consecutive clicks in the same zoomed area reuse the cached embedding (~15ms/click!)
+    const qx = Math.max(0, Math.floor(regionViewport.x * 50) / 50)
+    const qy = Math.max(0, Math.floor(regionViewport.y * 50) / 50)
+    const qw = Math.min(1 - qx, Math.ceil(regionViewport.w * 50) / 50)
+    const qh = Math.min(1 - qy, Math.ceil(regionViewport.h * 50) / 50)
+    roiCrop = { x0: qx * ow, y0: qy * oh, w: qw * ow, h: qh * oh }
+  }
+
+  const { runtime, entry } = await getOrComputeMobileSamEmbedding(dataUrl, onStatus, roiCrop, preloadedImg)
   const { ort, decoderSession } = runtime
 
   const origClickX = (clickX / Math.max(1, canvasW)) * entry.origW
@@ -722,11 +815,16 @@ export async function segmentClickWithMobileSam(
       comp.maxX,
       comp.maxY
     )
-    const sx = canvasW / mw
-    const sy = canvasH / mh
+    const cropOffCanvasX = (entry.crop.x0 / Math.max(1, entry.origW)) * canvasW
+    const cropOffCanvasY = (entry.crop.y0 / Math.max(1, entry.origH)) * canvasH
+    const sx = ((entry.crop.w / Math.max(1, entry.origW)) * canvasW) / mw
+    const sy = ((entry.crop.h / Math.max(1, entry.origH)) * canvasH) / mh
 
     return {
-      polygon: orthoPoly.map((p) => ({ x: p.x * sx, y: p.y * sy })),
+      polygon: orthoPoly.map((p) => ({
+        x: Math.max(0, Math.min(canvasW - 1, cropOffCanvasX + p.x * sx)),
+        y: Math.max(0, Math.min(canvasH - 1, cropOffCanvasY + p.y * sy)),
+      })),
       score,
       areaPx: Math.round(comp.xs.length * sx * sy),
     }
@@ -791,166 +889,340 @@ function classifyRoofColor(avgR: number, avgG: number, avgB: number): 'branco' |
  * - Reuses flood-fill typed arrays & explicitly disposes every ONNX tensor (zero memory leak!)
  * - Yields to browser UI every 2 prompts (browser & Log de Processamento never freeze!)
  */
-export async function detectBuildingsWithMobileSam(
-  dataUrl: string,
-  yearLabel: string,
-  options: DetectionOptions = DEFAULT_DETECTION_OPTIONS,
-  onStatus?: (msg: string) => void
-): Promise<ImageDetectionResult> {
-  onStatus?.(`Preparando imagem ${yearLabel} para MobileSAM...`)
-  await yieldToUi()
+export interface MergeableAutoBox {
+  x: number
+  y: number
+  w: number
+  h: number
+  confidence: number
+  polygon?: Array<{ x: number; y: number }>
+}
 
-  const img = await loadImage(dataUrl)
-  const origW = img.naturalWidth || img.width || 960
-  const origH = img.naturalHeight || img.height || 600
-  const targetW = Math.min(960, origW)
-  const targetScale = targetW / origW
-  const targetH = Math.round(origH * targetScale)
+/**
+ * Merges newly detected boxes into existing ones without duplicating overlapping roofs.
+ * Checks both bounding-box IoU and centroid proximity so tiled or accumulative scans sum cleanly.
+ */
+export function mergeAutoBoxesDeduplicated<T extends MergeableAutoBox>(
+  existing: T[],
+  incoming: T[]
+): { merged: T[]; addedCount: number } {
+  const merged: T[] = [...existing]
+  let addedCount = 0
 
-  const workCanvas = document.createElement('canvas')
-  workCanvas.width = targetW
-  workCanvas.height = targetH
-  const wCtx = workCanvas.getContext('2d', { willReadFrequently: true })
-  if (!wCtx) throw new Error('Canvas indisponível para MobileSAM automático.')
-  wCtx.drawImage(img, 0, 0, targetW, targetH)
-  const rgba = wCtx.getImageData(0, 0, targetW, targetH).data
-  workCanvas.width = 1
-  workCanvas.height = 1
+  for (const cand of incoming) {
+    const cx = cand.x + cand.w * 0.5
+    const cy = cand.y + cand.h * 0.5
+    const candArea = Math.max(1, cand.w * cand.h)
+    let isDup = false
 
-  const borderColor = options.borderColor || 'none'
-  const polygons: DrawnPolygonRegion[] = extractDrawnPolygons(
-    rgba,
-    targetW,
-    targetH,
-    borderColor,
-    options.referencePolygons,
-    Boolean(options.singlePolygonMode)
-  )
-
-  const hasPolyMask = borderColor !== 'none' && polygons.length > 0
-  const activeRois: Array<{
-    poly?: DrawnPolygonRegion
-    minX: number
-    minY: number
-    maxX: number
-    maxY: number
-    area: number
-  }> = hasPolyMask
-    ? polygons.map((p) => ({
-        poly: p,
-        minX: Math.max(4, Math.floor(p.bbox[0])),
-        minY: Math.max(4, Math.floor(p.bbox[1])),
-        maxX: Math.min(targetW - 5, Math.ceil(p.bbox[2])),
-        maxY: Math.min(targetH - 5, Math.ceil(p.bbox[3])),
-        area: Math.max(100, p.areaPx),
-      }))
-    : [
-        {
-          minX: 8,
-          minY: 8,
-          maxX: targetW - 9,
-          maxY: Math.floor(targetH * 0.95),
-          area: targetW * targetH * 0.95,
-        },
-      ]
-
-  // Smart High-Res ROI Crop: if polygons occupy < 82% of a high-res image, focus MobileSAM directly on the ROI
-  // from the FULL-RESOLUTION source image so small houses get maximum detail without wasting pixels outside!
-  let roiCrop: RoiCropBox | undefined
-  if (hasPolyMask && Math.max(origW, origH) > 1200) {
-    let uMinX = targetW
-    let uMinY = targetH
-    let uMaxX = 0
-    let uMaxY = 0
-    for (const r of activeRois) {
-      if (r.minX < uMinX) uMinX = r.minX
-      if (r.minY < uMinY) uMinY = r.minY
-      if (r.maxX > uMaxX) uMaxX = r.maxX
-      if (r.maxY > uMaxY) uMaxY = r.maxY
+    for (const prev of merged) {
+      const ix0 = Math.max(cand.x, prev.x)
+      const iy0 = Math.max(cand.y, prev.y)
+      const ix1 = Math.min(cand.x + cand.w, prev.x + prev.w)
+      const iy1 = Math.min(cand.y + cand.h, prev.y + prev.h)
+      const iw = Math.max(0, ix1 - ix0)
+      const ih = Math.max(0, iy1 - iy0)
+      const inter = iw * ih
+      if (inter > 0) {
+        const prevArea = Math.max(1, prev.w * prev.h)
+        const union = candArea + prevArea - inter
+        const iou = inter / Math.max(1, union)
+        const minOverlap = inter / Math.max(1, Math.min(candArea, prevArea))
+        if (iou >= 0.28 || minOverlap >= 0.48) {
+          isDup = true
+          break
+        }
+      }
+      const px = prev.x + prev.w * 0.5
+      const py = prev.y + prev.h * 0.5
+      const minSide = Math.min(Math.max(cand.w, cand.h), Math.max(prev.w, prev.h))
+      if (Math.hypot(cx - px, cy - py) <= Math.max(5, minSide * 0.42)) {
+        isDup = true
+        break
+      }
     }
-    const padX = Math.max(16, Math.round((uMaxX - uMinX) * 0.08))
-    const padY = Math.max(16, Math.round((uMaxY - uMinY) * 0.08))
-    const cx0 = Math.max(0, (uMinX - padX) / targetScale)
-    const cy0 = Math.max(0, (uMinY - padY) / targetScale)
-    const cx1 = Math.min(origW, (uMaxX + padX) / targetScale)
-    const cy1 = Math.min(origH, (uMaxY + padY) / targetScale)
-    const cw = cx1 - cx0
-    const ch = cy1 - cy0
-    if (cw > 64 && ch > 64 && cw * ch < origW * origH * 0.85) {
-      roiCrop = { x0: cx0, y0: cy0, w: cw, h: ch }
+
+    if (!isDup) {
+      merged.push(cand)
+      addedCount++
     }
   }
 
-  const { runtime, entry } = await getOrComputeMobileSamEmbedding(dataUrl, onStatus, roiCrop, img)
-  const { ort, decoderSession } = runtime
+  return { merged, addedCount }
+}
 
-  interface PromptCandidate {
+function isBurnedOrDarkGround(r: number, g: number, b: number, luma: number): boolean {
+  if (luma < 86) return true
+  const maxC = Math.max(r, g, b)
+  const minC = Math.min(r, g, b)
+  const sat = maxC > 0 ? (maxC - minC) / maxC : 0
+  if (luma < 104 && sat < 0.20) return true
+  return false
+}
+
+function isBareSoilRgb(r: number, g: number, b: number, luma: number): boolean {
+  // Cerrado DF reddish-brown / ochre plowed fields, dirt roads, cleared lots
+  if (luma < 158 && r > g + 5 && g > b + 5 && r - b >= 14 && r - b <= 88 && r < 198) {
+    return true
+  }
+  return false
+}
+
+interface ActiveRoiBox {
+  poly?: DrawnPolygonRegion
+  minX: number
+  minY: number
+  maxX: number
+  maxY: number
+  area: number
+}
+
+/**
+ * Runs one high-resolution Roof-Seeded MobileSAM pass on a specific crop of the full-res image.
+ * Stage 1 (roof seed finding) executes on the tile's OWN high-res pixels (<= 1024px) rather than
+ * a downscaled overview, so even tiny houses on zoomed-out polygons are resolved sharply!
+ */
+async function runMobileSamRoofPassOnCrop(params: {
+  runtime: MobileSamRuntime
+  dataUrl: string
+  img: HTMLImageElement
+  crop: RoiCropBox
+  targetW: number
+  targetH: number
+  targetScale: number
+  activeRois: ActiveRoiBox[]
+  polygons: DrawnPolygonRegion[]
+  hasPolyMask: boolean
+  borderColor: string
+  options: DetectionOptions
+  coveredTarget: Uint8Array
+  buildings: DetectedBuilding[]
+  yearLabel: string
+  tileTag: string
+  disposeEmbeddingAfter: boolean
+  maxSeedsForPass: number
+  isTiledPass: boolean
+  onStatus?: (msg: string) => void
+}): Promise<number> {
+  const {
+    runtime,
+    dataUrl,
+    img,
+    crop,
+    targetW,
+    targetH,
+    targetScale,
+    activeRois,
+    polygons,
+    hasPolyMask,
+    borderColor,
+    options,
+    coveredTarget,
+    buildings,
+    yearLabel,
+    tileTag,
+    disposeEmbeddingAfter,
+    maxSeedsForPass,
+    isTiledPass,
+    onStatus,
+  } = params
+
+  const origW = img.naturalWidth || img.width || targetW
+  const origH = img.naturalHeight || img.height || targetH
+  const clampedCrop: RoiCropBox = {
+    x0: Math.max(0, Math.min(origW - 16, Math.floor(crop.x0))),
+    y0: Math.max(0, Math.min(origH - 16, Math.floor(crop.y0))),
+    w: Math.max(16, Math.min(origW - Math.max(0, Math.floor(crop.x0)), Math.ceil(crop.w))),
+    h: Math.max(16, Math.min(origH - Math.max(0, Math.floor(crop.y0)), Math.ceil(crop.h))),
+  }
+
+  // Render this tile at native detail up to 1024px for crisp roof-seed detection
+  const SAM_SIZE = 1024
+  const tileScale = SAM_SIZE / Math.max(clampedCrop.w, clampedCrop.h)
+  const tileW = Math.max(16, Math.min(SAM_SIZE, Math.round(clampedCrop.w * tileScale)))
+  const tileH = Math.max(16, Math.min(SAM_SIZE, Math.round(clampedCrop.h * tileScale)))
+
+  const tileCanvas = document.createElement('canvas')
+  tileCanvas.width = tileW
+  tileCanvas.height = tileH
+  const tCtx = tileCanvas.getContext('2d', { willReadFrequently: true })
+  if (!tCtx) return 0
+  tCtx.drawImage(
+    img,
+    clampedCrop.x0,
+    clampedCrop.y0,
+    clampedCrop.w,
+    clampedCrop.h,
+    0,
+    0,
+    tileW,
+    tileH
+  )
+  const tileRgba = tCtx.getImageData(0, 0, tileW, tileH).data
+  tileCanvas.width = 1
+  tileCanvas.height = 1
+
+  const tileLuma = new Float32Array(tileW * tileH)
+  for (let i = 0; i < tileW * tileH; i++) {
+    const p4 = i * 4
+    tileLuma[i] = 0.299 * tileRgba[p4] + 0.587 * tileRgba[p4 + 1] + 0.114 * tileRgba[p4 + 2]
+  }
+
+  // O(1) integral image on the HIGH-RES tile pixels
+  const integ = new Float64Array((tileW + 1) * (tileH + 1))
+  for (let y = 0; y < tileH; y++) {
+    let rowSum = 0
+    const rowOff = (y + 1) * (tileW + 1)
+    const prevOff = y * (tileW + 1)
+    for (let x = 0; x < tileW; x++) {
+      rowSum += tileLuma[y * tileW + x]
+      integ[rowOff + x + 1] = integ[prevOff + x + 1] + rowSum
+    }
+  }
+  const boxMeanTileLuma = (cx: number, cy: number, rad: number): number => {
+    const x0 = Math.max(0, cx - rad)
+    const y0 = Math.max(0, cy - rad)
+    const x1 = Math.min(tileW - 1, cx + rad)
+    const y1 = Math.min(tileH - 1, cy + rad)
+    const area = Math.max(1, (x1 - x0 + 1) * (y1 - y0 + 1))
+    const s =
+      integ[(y1 + 1) * (tileW + 1) + (x1 + 1)] -
+      integ[y0 * (tileW + 1) + (x1 + 1)] -
+      integ[(y1 + 1) * (tileW + 1) + x0] +
+      integ[y0 * (tileW + 1) + x0]
+    return s / area
+  }
+
+  const tileToTargetX = (clampedCrop.w / Math.max(1, tileW)) * targetScale
+  const tileToTargetY = (clampedCrop.h / Math.max(1, tileH)) * targetScale
+  const offTargetX = clampedCrop.x0 * targetScale
+  const offTargetY = clampedCrop.y0 * targetScale
+
+  interface TileSeed {
+    dx: number
+    dy: number
     tx: number
     ty: number
     roiIdx: number
     priority: number
   }
-  const candidates: PromptCandidate[] = []
+  const rawSeeds: TileSeed[] = []
+  const scanStep = 4
+  const bgRad = isTiledPass ? 22 : 18
 
-  for (let rIdx = 0; rIdx < activeRois.length; rIdx++) {
-    const roi = activeRois[rIdx]
-    const roiW = Math.max(1, roi.maxX - roi.minX)
-    const roiH = Math.max(1, roi.maxY - roi.minY)
-    const step = Math.max(16, Math.min(48, Math.round(Math.sqrt((roiW * roiH) / 78))))
+  for (let dy = 4; dy <= tileH - 5; dy += scanStep) {
+    const ty = Math.max(0, Math.min(targetH - 1, Math.round(offTargetY + dy * tileToTargetY)))
+    for (let dx = 4; dx <= tileW - 5; dx += scanStep) {
+      const tx = Math.max(0, Math.min(targetW - 1, Math.round(offTargetX + dx * tileToTargetX)))
+      if (coveredTarget[ty * targetW + tx] === 1) continue
 
-    for (let y = roi.minY + Math.floor(step * 0.5); y <= roi.maxY - 4; y += step) {
-      for (let x = roi.minX + Math.floor(step * 0.5); x <= roi.maxX - 4; x += step) {
-        if (roi.poly && !pointInHull(x, y, roi.poly.hull)) continue
-
-        let rSum = 0
-        let gSum = 0
-        let bSum = 0
-        let vegHits = 0
-        let borderHits = 0
-        let count = 0
-        for (let dy = -2; dy <= 2; dy++) {
-          const py = y + dy
-          if (py < 0 || py >= targetH) continue
-          for (let dx = -2; dx <= 2; dx++) {
-            const px = x + dx
-            if (px < 0 || px >= targetW) continue
-            const p4 = (py * targetW + px) * 4
-            const r = rgba[p4]
-            const g = rgba[p4 + 1]
-            const b = rgba[p4 + 2]
-            if (isBorderStrokeRgb(r, g, b, borderColor)) borderHits++
-            if (isVegetationRgb(r, g, b)) vegHits++
-            rSum += r
-            gSum += g
-            bSum += b
-            count++
-          }
+      let roiIdx = -1
+      for (let rIdx = 0; rIdx < activeRois.length; rIdx++) {
+        const roi = activeRois[rIdx]
+        if (tx < roi.minX || tx > roi.maxX || ty < roi.minY || ty > roi.maxY) continue
+        if (!roi.poly || pointInHull(tx, ty, roi.poly.hull)) {
+          roiIdx = rIdx
+          break
         }
-        if (count === 0 || borderHits > 0) continue
-        if (vegHits / count > 0.45) continue
-
-        const avgR = rSum / count
-        const avgG = gSum / count
-        const avgB = bSum / count
-        const luma = 0.299 * avgR + 0.587 * avgG + 0.114 * avgB
-        if (luma < 44) continue
-
-        const terracottaBonus = avgR > avgG + 14 && avgR > avgB + 22 ? 45 : 0
-        const brightBonus = luma > 135 ? (luma - 110) * 0.7 : 0
-        candidates.push({
-          tx: x,
-          ty: y,
-          roiIdx: rIdx,
-          priority: luma + terracottaBonus + brightBonus,
-        })
       }
+      if (roiIdx === -1) continue
+
+      let rSum = 0
+      let gSum = 0
+      let bSum = 0
+      let vegHits = 0
+      let borderHits = 0
+      let cnt = 0
+      for (let oy = -1; oy <= 1; oy++) {
+        const py = dy + oy
+        if (py < 0 || py >= tileH) continue
+        for (let ox = -1; ox <= 1; ox++) {
+          const px = dx + ox
+          if (px < 0 || px >= tileW) continue
+          const p4 = (py * tileW + px) * 4
+          const r = tileRgba[p4]
+          const g = tileRgba[p4 + 1]
+          const b = tileRgba[p4 + 2]
+          if (isBorderStrokeRgb(r, g, b, borderColor)) borderHits++
+          if (isVegetationRgb(r, g, b)) vegHits++
+          rSum += r
+          gSum += g
+          bSum += b
+          cnt++
+        }
+      }
+      if (cnt === 0 || borderHits > 0 || vegHits > 2) continue
+
+      const r = rSum / cnt
+      const g = gSum / cnt
+      const b = bSum / cnt
+      const luma = 0.299 * r + 0.587 * g + 0.114 * b
+
+      if (isBurnedOrDarkGround(r, g, b, luma)) continue
+
+      const bgLuma = boxMeanTileLuma(dx, dy, bgRad)
+      const localContrast = luma - bgLuma
+
+      const maxC = Math.max(r, g, b)
+      const minC = Math.min(r, g, b)
+      const sat = maxC > 0 ? (maxC - minC) / maxC : 0
+
+      // Roof Type 1: Bright white / metallic / fiber-cement roof (highest priority!)
+      const isBrightRoof = luma >= 136 && sat < 0.28 && localContrast >= 10
+      // Roof Type 2: Crisp light-gray / concrete slab roof
+      const isGrayRoof = luma >= 114 && sat < 0.20 && localContrast >= 15
+      // Roof Type 3: Distinct terracotta / clay tile roof (telhado de barro — brighter & sharper than dull plowed soil)
+      const isCeramicRoof =
+        r >= 135 && r > g + 14 && r > b + 28 && sat >= 0.22 && localContrast >= 14
+
+      if (!isBrightRoof && !isGrayRoof && !isCeramicRoof) continue
+      if (isBareSoilRgb(r, g, b, luma) && localContrast < 24) continue
+
+      const score =
+        localContrast * 2.4 +
+        (isBrightRoof ? 65 : isGrayRoof ? 42 : 30) +
+        Math.max(0, luma - 115) * 0.5
+      rawSeeds.push({ dx, dy, tx, ty, roiIdx, priority: score })
     }
   }
 
-  candidates.sort((a, b) => b.priority - a.priority)
-  const maxPrompts = Math.min(85, candidates.length)
+  if (rawSeeds.length === 0) return 0
 
-  // CRITICAL MEMORY FIX: always decode at <= 1024px (entry.scaledH x entry.scaledW), NEVER raw 4K/8K!
+  // NMS in tile coordinates (so small nearby houses in a high-res tile each keep their own seed!)
+  rawSeeds.sort((a, b) => b.priority - a.priority)
+  const candidates: TileSeed[] = []
+  const nmsRad = isTiledPass ? 12 : 10
+  const nmsRadSq = nmsRad * nmsRad
+  for (const s of rawSeeds) {
+    let tooClose = false
+    for (const kept of candidates) {
+      const ex = s.dx - kept.dx
+      const ey = s.dy - kept.dy
+      if (ex * ex + ey * ey < nmsRadSq) {
+        tooClose = true
+        break
+      }
+    }
+    if (!tooClose) {
+      candidates.push(s)
+      if (candidates.length >= maxSeedsForPass) break
+    }
+  }
+
+  if (candidates.length === 0) return 0
+
+  onStatus?.(`MobileSAM ${tileTag} (${yearLabel}): codificando recorte...`)
+  await yieldToUi()
+
+  let entry: CachedMobileSamEmbedding
+  if (disposeEmbeddingAfter) {
+    entry = await computeDisposableMobileSamEmbedding(runtime, img, clampedCrop)
+  } else {
+    const res = await getOrComputeMobileSamEmbedding(dataUrl, onStatus, clampedCrop, img)
+    entry = res.entry
+  }
+
+  const { ort, decoderSession } = runtime
   const decH = entry.scaledH
   const decW = entry.scaledW
   const decTotal = decW * decH
@@ -960,36 +1232,33 @@ export async function detectBuildingsWithMobileSam(
   const origImSize = new ort.Tensor('float32', new Float32Array([decH, decW]), [2])
   const pointLabels = new ort.Tensor('float32', new Float32Array([1, -1]), [1, 2])
 
-  // Single reusable scratch buffer for flood-fill (<= 5MB total instead of 188MB x 85!)
   const scratch = {
     visited: new Uint8Array(decTotal),
     queue: new Int32Array(decTotal),
     stamp: 1,
   }
 
-  const coveredTarget = new Uint8Array(targetW * targetH)
-  const minAreaTarget = Math.max(32, options.minAreaPx || DEFAULT_DETECTION_OPTIONS.minAreaPx)
+  // Allow smaller roofs when scanning wide/zoomed-out polygons via high-res tiles!
+  const userMinArea = options.minAreaPx || DEFAULT_DETECTION_OPTIONS.minAreaPx
+  const minAreaTarget = isTiledPass ? Math.max(10, Math.min(userMinArea, 18)) : Math.max(14, userMinArea)
   const maxAreaOpt = options.maxAreaPx || DEFAULT_DETECTION_OPTIONS.maxAreaPx
-  const minRect = Math.max(0.42, options.minRectangularity ?? 0.44)
-  const minConf = Math.max(0.46, options.minConfidence ?? 0.56)
+  const minRect = Math.max(0.40, options.minRectangularity ?? 0.44)
+  const minConf = Math.max(0.45, options.minConfidence ?? 0.56)
   const enabledColors = options.enabledColors || DEFAULT_DETECTION_OPTIONS.enabledColors!
 
-  const buildings: DetectedBuilding[] = []
-
+  let addedHere = 0
   try {
-    for (let i = 0; i < maxPrompts; i++) {
+    for (let i = 0; i < candidates.length; i++) {
       const c = candidates[i]
       if (coveredTarget[c.ty * targetW + c.tx] === 1) continue
 
-      if (i % 4 === 0) {
-        onStatus?.(`MobileSAM Auto (${yearLabel}): analisando região ${i + 1}/${maxPrompts}...`)
-        await yieldToUi()
+      if (i % 3 === 0) {
+        onStatus?.(`MobileSAM ${tileTag} (${yearLabel}): telhado ${i + 1}/${candidates.length}...`)
       }
+      await yieldToUi()
 
-      const origX = c.tx / targetScale
-      const origY = c.ty / targetScale
-      const samX = (origX - entry.crop.x0) * entry.scale
-      const samY = (origY - entry.crop.y0) * entry.scale
+      const samX = (c.dx / Math.max(1, tileW)) * decW
+      const samY = (c.dy / Math.max(1, tileH)) * decH
       if (samX < 0 || samX >= decW || samY < 0 || samY >= decH) continue
 
       const pointCoords = new ort.Tensor('float32', new Float32Array([samX, samY, 0, 0]), [1, 2, 2])
@@ -1014,7 +1283,6 @@ export async function detectBuildingsWithMobileSam(
 
         if (iouScore < minConf) continue
 
-        // Advance reusable stamp (reset array only every 250 iterations)
         scratch.stamp++
         if (scratch.stamp >= 250) {
           scratch.visited.fill(0)
@@ -1031,9 +1299,10 @@ export async function detectBuildingsWithMobileSam(
           seedMy,
           mw * mh <= decTotal ? scratch : undefined
         )
-        if (!comp || comp.xs.length < 20) continue
+        if (!comp || comp.xs.length < 14) continue
 
-        // Map mask coordinates (in cropped <=1024px space) cleanly back to targetW x targetH
+        const maskToTileX = tileW / Math.max(1, mw)
+        const maskToTileY = tileH / Math.max(1, mh)
         const cropScaleToTargetX = (entry.crop.w / Math.max(1, mw)) * targetScale
         const cropScaleToTargetY = (entry.crop.h / Math.max(1, mh)) * targetScale
         const cropOffTargetX = entry.crop.x0 * targetScale
@@ -1041,42 +1310,79 @@ export async function detectBuildingsWithMobileSam(
 
         const areaTarget = comp.xs.length * cropScaleToTargetX * cropScaleToTargetY
         const roi = activeRois[c.roiIdx]
-        const maxAllowedArea = Math.min(maxAreaOpt, roi.area * 0.42, targetW * targetH * 0.32)
+        // Strict building size cap: prevents MobileSAM from grabbing entire fenced lots, plowed fields (roças), or burned patches!
+        const maxAllowedArea = Math.min(maxAreaOpt, roi.area * 0.045, targetW * targetH * 0.025, 11000)
 
         if (areaTarget < minAreaTarget || areaTarget > maxAllowedArea) continue
 
         let overlapCount = 0
         let vegCount = 0
+        let burnedCount = 0
+        let soilCount = 0
         let rSum = 0
         let gSum = 0
         let bSum = 0
         let sampleCount = 0
         let txSum = 0
         let tySum = 0
+        let dxSum = 0
+        let dySum = 0
 
         const sampleStride = comp.xs.length > 2500 ? Math.ceil(comp.xs.length / 1500) : 1
         for (let k = 0; k < comp.xs.length; k += sampleStride) {
           const tx = Math.max(0, Math.min(targetW - 1, Math.round(cropOffTargetX + comp.xs[k] * cropScaleToTargetX)))
           const ty = Math.max(0, Math.min(targetH - 1, Math.round(cropOffTargetY + comp.ys[k] * cropScaleToTargetY)))
           if (coveredTarget[ty * targetW + tx] === 1) overlapCount++
-          const p4 = (ty * targetW + tx) * 4
-          const r = rgba[p4]
-          const g = rgba[p4 + 1]
-          const b = rgba[p4 + 2]
+
+          const tpx = Math.max(0, Math.min(tileW - 1, Math.round(comp.xs[k] * maskToTileX)))
+          const tpy = Math.max(0, Math.min(tileH - 1, Math.round(comp.ys[k] * maskToTileY)))
+          const p4 = (tpy * tileW + tpx) * 4
+          const r = tileRgba[p4]
+          const g = tileRgba[p4 + 1]
+          const b = tileRgba[p4 + 2]
+          const lum = tileLuma[tpy * tileW + tpx]
           if (isVegetationRgb(r, g, b)) vegCount++
+          if (isBurnedOrDarkGround(r, g, b, lum)) burnedCount++
+          if (isBareSoilRgb(r, g, b, lum)) soilCount++
           rSum += r
           gSum += g
           bSum += b
           txSum += tx
           tySum += ty
+          dxSum += tpx
+          dySum += tpy
           sampleCount++
         }
         if (sampleCount === 0) continue
-        if (overlapCount / sampleCount > 0.32) continue
-        if (vegCount / sampleCount > 0.34) continue
+        if (overlapCount / sampleCount > 0.30) continue
+        if (vegCount / sampleCount > 0.30) continue
+        if (burnedCount / sampleCount > 0.38) continue
+
+        const avgR = rSum / sampleCount
+        const avgG = gSum / sampleCount
+        const avgB = bSum / sampleCount
+        const meanLuma = 0.299 * avgR + 0.587 * avgG + 0.114 * avgB
+        if (meanLuma < 92) continue
 
         const centTx = txSum / sampleCount
         const centTy = tySum / sampleCount
+        const centDx = dxSum / sampleCount
+        const centDy = dySum / sampleCount
+
+        const areaTile = comp.xs.length * maskToTileX * maskToTileY
+        const localBg = boxMeanTileLuma(
+          Math.round(centDx),
+          Math.round(centDy),
+          Math.min(44, Math.max(18, Math.round(Math.sqrt(areaTile) * 1.1)))
+        )
+        const roofPop = meanLuma - localBg
+        const soilRatio = soilCount / sampleCount
+        // Hard-block plowed Cerrado plots / bare-soil lots (terra vermelha / lote limpo)
+        if (soilRatio > 0.35 && roofPop < 20) continue
+        if (areaTarget > 1800 && soilRatio > 0.22) continue
+        if (areaTarget > 1600 && meanLuma < 145 && roofPop < 22) continue
+        if (areaTarget > 750 && roofPop < 14 && meanLuma < 142) continue
+        if (roofPop < 6 && meanLuma < 134) continue
 
         let matchedPoly: DrawnPolygonRegion | undefined
         if (hasPolyMask) {
@@ -1084,9 +1390,6 @@ export async function detectBuildingsWithMobileSam(
           if (!matchedPoly) continue
         }
 
-        const avgR = rSum / sampleCount
-        const avgG = gSum / sampleCount
-        const avgB = bSum / sampleCount
         const roofType = classifyRoofColor(avgR, avgG, avgB)
         if (!enabledColors[roofType]) continue
 
@@ -1119,28 +1422,18 @@ export async function detectBuildingsWithMobileSam(
         const bh = Math.max(2, bMaxY - bMinY)
 
         const aspect = Math.max(bw / bh, bh / bw)
-        if (aspect > 7.5) continue
+        if (aspect > 6.5) continue
 
-        for (let k = 0; k < comp.xs.length; k++) {
-          const tx = Math.max(0, Math.min(targetW - 1, Math.round(cropOffTargetX + comp.xs[k] * cropScaleToTargetX)))
-          const ty = Math.max(0, Math.min(targetH - 1, Math.round(cropOffTargetY + comp.ys[k] * cropScaleToTargetY)))
-          coveredTarget[ty * targetW + tx] = 1
-        }
-
-        const relCx = matchedPoly
-          ? (centTx - matchedPoly.bbox[0]) / Math.max(1, matchedPoly.bbox[2] - matchedPoly.bbox[0])
-          : undefined
-        const relCy = matchedPoly
-          ? (centTy - matchedPoly.bbox[1]) / Math.max(1, matchedPoly.bbox[3] - matchedPoly.bbox[1])
-          : undefined
-
-        const finalConf = Math.min(0.99, Math.max(0.5, iouScore * 0.78 + rectangularity * 0.22))
-
-        buildings.push({
+        // Extra centroid/IoU dedup against buildings already added in adjacent overlapping tiles
+        const candBld: DetectedBuilding = {
           cx: centTx / targetW,
           cy: centTy / targetH,
-          relCx,
-          relCy,
+          relCx: matchedPoly
+            ? (centTx - matchedPoly.bbox[0]) / Math.max(1, matchedPoly.bbox[2] - matchedPoly.bbox[0])
+            : undefined,
+          relCy: matchedPoly
+            ? (centTy - matchedPoly.bbox[1]) / Math.max(1, matchedPoly.bbox[3] - matchedPoly.bbox[1])
+            : undefined,
           x: bMinX,
           y: bMinY,
           w: bw,
@@ -1148,10 +1441,24 @@ export async function detectBuildingsWithMobileSam(
           area: Math.round(areaTarget),
           rectangularity,
           roofType,
-          confidence: Number(finalConf.toFixed(3)),
+          confidence: Number(
+            Math.min(0.99, Math.max(0.5, iouScore * 0.72 + rectangularity * 0.18 + Math.min(0.1, roofPop / 250))).toFixed(3)
+          ),
           polygonIndex: matchedPoly?.index,
           polygon: polyTarget,
-        })
+        }
+
+        const { addedCount } = mergeAutoBoxesDeduplicated(buildings, [candBld])
+        if (addedCount === 0) continue
+
+        for (let k = 0; k < comp.xs.length; k++) {
+          const tx = Math.max(0, Math.min(targetW - 1, Math.round(cropOffTargetX + comp.xs[k] * cropScaleToTargetX)))
+          const ty = Math.max(0, Math.min(targetH - 1, Math.round(cropOffTargetY + comp.ys[k] * cropScaleToTargetY)))
+          coveredTarget[ty * targetW + tx] = 1
+        }
+
+        buildings.push(candBld)
+        addedHere++
       } finally {
         disposeTensorSafe(pointCoords)
         for (const k of Object.keys(results)) {
@@ -1164,8 +1471,173 @@ export async function detectBuildingsWithMobileSam(
     disposeTensorSafe(hasMaskInput)
     disposeTensorSafe(origImSize)
     disposeTensorSafe(pointLabels)
+    if (disposeEmbeddingAfter) {
+      disposeTensorSafe(entry.embeddingTensor)
+    }
   }
 
+  return addedHere
+}
+
+/**
+ * Automatic MobileSAM Building Detection (Zoom-Out Multi-Tile + Anti-Queimada + Memory-Safe):
+ * - Automatically splits wide/zoomed-out ROIs into overlapping high-res tiles (2x2 or up to 3x3)
+ *   so small roofs in large UGM polygons get 2x-3x higher resolution inside MobileSAM!
+ * - Runs roof-seeded prompting on each tile's native pixels, hard-blocking burned areas (queimadas)
+ *   and flat bare-soil lots, and disposes each tile's embedding immediately (zero RAM buildup).
+ */
+export async function detectBuildingsWithMobileSam(
+  dataUrl: string,
+  yearLabel: string,
+  options: DetectionOptions = DEFAULT_DETECTION_OPTIONS,
+  onStatus?: (msg: string) => void
+): Promise<ImageDetectionResult> {
+  onStatus?.(`Preparando imagem ${yearLabel} para MobileSAM...`)
+  await yieldToUi()
+
+  const runtime = await ensureMobileSamLoaded(onStatus)
+  const img = await loadImage(dataUrl)
+  const origW = img.naturalWidth || img.width || 960
+  const origH = img.naturalHeight || img.height || 600
+  const targetW = Math.min(960, origW)
+  const targetScale = targetW / origW
+  const targetH = Math.round(origH * targetScale)
+
+  const workCanvas = document.createElement('canvas')
+  workCanvas.width = targetW
+  workCanvas.height = targetH
+  const wCtx = workCanvas.getContext('2d', { willReadFrequently: true })
+  if (!wCtx) throw new Error('Canvas indisponível para MobileSAM automático.')
+  wCtx.drawImage(img, 0, 0, targetW, targetH)
+  const rgba = wCtx.getImageData(0, 0, targetW, targetH).data
+  workCanvas.width = 1
+  workCanvas.height = 1
+
+  const borderColor = options.borderColor || 'none'
+  const polygons: DrawnPolygonRegion[] = extractDrawnPolygons(
+    rgba,
+    targetW,
+    targetH,
+    borderColor,
+    options.referencePolygons,
+    Boolean(options.singlePolygonMode)
+  )
+
+  const hasPolyMask = borderColor !== 'none' && polygons.length > 0
+  const activeRois: ActiveRoiBox[] = hasPolyMask
+    ? polygons.map((p) => ({
+        poly: p,
+        minX: Math.max(4, Math.floor(p.bbox[0])),
+        minY: Math.max(4, Math.floor(p.bbox[1])),
+        maxX: Math.min(targetW - 5, Math.ceil(p.bbox[2])),
+        maxY: Math.min(targetH - 5, Math.ceil(p.bbox[3])),
+        area: Math.max(100, p.areaPx),
+      }))
+    : [
+        {
+          minX: 8,
+          minY: 8,
+          maxX: targetW - 9,
+          maxY: Math.floor(targetH * 0.95),
+          area: targetW * targetH * 0.95,
+        },
+      ]
+
+  // Compute union ROI in original full-res coordinates
+  let uMinX = targetW
+  let uMinY = targetH
+  let uMaxX = 0
+  let uMaxY = 0
+  for (const r of activeRois) {
+    if (r.minX < uMinX) uMinX = r.minX
+    if (r.minY < uMinY) uMinY = r.minY
+    if (r.maxX > uMaxX) uMaxX = r.maxX
+    if (r.maxY > uMaxY) uMaxY = r.maxY
+  }
+  const padX = Math.max(12, Math.round((uMaxX - uMinX) * 0.05))
+  const padY = Math.max(12, Math.round((uMaxY - uMinY) * 0.05))
+  const roiOrigX0 = Math.max(0, (uMinX - padX) / targetScale)
+  const roiOrigY0 = Math.max(0, (uMinY - padY) / targetScale)
+  const roiOrigX1 = Math.min(origW, (uMaxX + padX) / targetScale)
+  const roiOrigY1 = Math.min(origH, (uMaxY + padY) / targetScale)
+  const roiOrigW = Math.max(64, roiOrigX1 - roiOrigX0)
+  const roiOrigH = Math.max(64, roiOrigY1 - roiOrigY0)
+
+  // Adaptive overlapping tile grid capped at 2x2 (max 4 tiles) for zoomed-out polygons:
+  // 4x pixel area on small roofs while keeping processing fast and never freezing Chrome!
+  let cols = 1
+  let rows = 1
+  if (Math.max(roiOrigW, roiOrigH) > 1150) {
+    cols = roiOrigW > 1150 ? 2 : 1
+    rows = roiOrigH > 1150 ? 2 : 1
+  } else if (hasPolyMask && uMaxX - uMinX > 360 && uMaxY - uMinY > 280) {
+    cols = 2
+    rows = 2
+  }
+
+  const tiles: RoiCropBox[] = []
+  if (cols === 1 && rows === 1) {
+    tiles.push({ x0: roiOrigX0, y0: roiOrigY0, w: roiOrigW, h: roiOrigH })
+  } else {
+    const overlap = 0.14
+    const stepW = roiOrigW / cols
+    const stepH = roiOrigH / rows
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const x0 = Math.max(0, roiOrigX0 + c * stepW - (c > 0 ? stepW * overlap : 0))
+        const y0 = Math.max(0, roiOrigY0 + r * stepH - (r > 0 ? stepH * overlap : 0))
+        const x1 = Math.min(origW, roiOrigX0 + (c + 1) * stepW + (c < cols - 1 ? stepW * overlap : 0))
+        const y1 = Math.min(origH, roiOrigY0 + (r + 1) * stepH + (r < rows - 1 ? stepH * overlap : 0))
+        const tw = x1 - x0
+        const th = y1 - y0
+        if (tw < 48 || th < 48) continue
+        // Skip tiles that do not intersect any active ROI bounding box
+        const tx0 = x0 * targetScale
+        const ty0 = y0 * targetScale
+        const tx1 = x1 * targetScale
+        const ty1 = y1 * targetScale
+        const hitsRoi = activeRois.some(
+          (roi) => tx1 >= roi.minX && tx0 <= roi.maxX && ty1 >= roi.minY && ty0 <= roi.maxY
+        )
+        if (hitsRoi) {
+          tiles.push({ x0, y0, w: tw, h: th })
+        }
+      }
+    }
+  }
+
+  const coveredTarget = new Uint8Array(targetW * targetH)
+  const buildings: DetectedBuilding[] = []
+  const isTiled = tiles.length > 1
+
+  for (let t = 0; t < tiles.length; t++) {
+    const tileTag = isTiled ? `quadrante ${t + 1}/${tiles.length}` : 'Auto'
+    await runMobileSamRoofPassOnCrop({
+      runtime,
+      dataUrl,
+      img,
+      crop: tiles[t],
+      targetW,
+      targetH,
+      targetScale,
+      activeRois,
+      polygons,
+      hasPolyMask,
+      borderColor,
+      options,
+      coveredTarget,
+      buildings,
+      yearLabel,
+      tileTag,
+      disposeEmbeddingAfter: isTiled,
+      maxSeedsForPass: isTiled ? 55 : 95,
+      isTiledPass: isTiled,
+      onStatus,
+    })
+    await yieldToUi()
+  }
+
+  const minConf = Math.max(0.45, options.minConfidence ?? 0.56)
   const perPolygonCounts = polygons.map((poly) => ({
     index: poly.index,
     count: buildings.filter((b) => b.polygonIndex === poly.index).length,
@@ -1189,4 +1661,122 @@ export async function detectBuildingsWithMobileSam(
     polygons,
     perPolygonCounts,
   }
+}
+
+/**
+ * Accumulative Region MobileSAM Detection:
+ * Runs high-res MobileSAM ONLY inside a user-framed zoomed-in region (normalized 0..1 viewport)
+ * of the full image, respects the full polygon border mask, skips already-detected boxes,
+ * and returns ONLY the newly detected buildings already mapped to full-canvas (targetW x targetH) coordinates!
+ */
+export async function detectBuildingsInRegionWithMobileSam(
+  fullDataUrl: string,
+  regionViewport: { x: number; y: number; w: number; h: number },
+  targetW: number,
+  targetH: number,
+  yearLabel: string,
+  options: DetectionOptions = DEFAULT_DETECTION_OPTIONS,
+  onStatus?: (msg: string) => void,
+  existingBoxes?: MergeableAutoBox[]
+): Promise<DetectedBuilding[]> {
+  onStatus?.(`Preparando recorte de alta resolução (${yearLabel})...`)
+  await yieldToUi()
+
+  const runtime = await ensureMobileSamLoaded(onStatus)
+  const img = await loadImage(fullDataUrl)
+  const origW = img.naturalWidth || img.width || targetW
+  const origH = img.naturalHeight || img.height || targetH
+  const targetScale = targetW / Math.max(1, origW)
+
+  const borderColor = options.borderColor || 'none'
+  let polygons: DrawnPolygonRegion[] = []
+  if (borderColor !== 'none') {
+    const workCanvas = document.createElement('canvas')
+    workCanvas.width = targetW
+    workCanvas.height = targetH
+    const wCtx = workCanvas.getContext('2d', { willReadFrequently: true })
+    if (wCtx) {
+      wCtx.drawImage(img, 0, 0, targetW, targetH)
+      const rgba = wCtx.getImageData(0, 0, targetW, targetH).data
+      workCanvas.width = 1
+      workCanvas.height = 1
+      polygons = extractDrawnPolygons(
+        rgba,
+        targetW,
+        targetH,
+        borderColor,
+        options.referencePolygons,
+        Boolean(options.singlePolygonMode)
+      )
+    }
+  }
+
+  const hasPolyMask = borderColor !== 'none' && polygons.length > 0
+  const activeRois: ActiveRoiBox[] = hasPolyMask
+    ? polygons.map((p) => ({
+        poly: p,
+        minX: Math.max(4, Math.floor(p.bbox[0])),
+        minY: Math.max(4, Math.floor(p.bbox[1])),
+        maxX: Math.min(targetW - 5, Math.ceil(p.bbox[2])),
+        maxY: Math.min(targetH - 5, Math.ceil(p.bbox[3])),
+        area: Math.max(100, p.areaPx),
+      }))
+    : [
+        {
+          minX: 4,
+          minY: 4,
+          maxX: targetW - 5,
+          maxY: targetH - 5,
+          area: targetW * targetH,
+        },
+      ]
+
+  const coveredTarget = new Uint8Array(targetW * targetH)
+  if (existingBoxes && existingBoxes.length > 0) {
+    for (const b of existingBoxes) {
+      const x0 = Math.max(0, Math.floor(b.x))
+      const y0 = Math.max(0, Math.floor(b.y))
+      const x1 = Math.min(targetW - 1, Math.ceil(b.x + b.w))
+      const y1 = Math.min(targetH - 1, Math.ceil(b.y + b.h))
+      for (let py = y0; py <= y1; py++) {
+        const rowOff = py * targetW
+        for (let px = x0; px <= x1; px++) {
+          coveredTarget[rowOff + px] = 1
+        }
+      }
+    }
+  }
+
+  const crop: RoiCropBox = {
+    x0: Math.max(0, Math.min(origW - 32, regionViewport.x * origW)),
+    y0: Math.max(0, Math.min(origH - 32, regionViewport.y * origH)),
+    w: Math.max(32, Math.min(origW, regionViewport.w * origW)),
+    h: Math.max(32, Math.min(origH, regionViewport.h * origH)),
+  }
+
+  const newlyDetected: DetectedBuilding[] = []
+  await runMobileSamRoofPassOnCrop({
+    runtime,
+    dataUrl: fullDataUrl,
+    img,
+    crop,
+    targetW,
+    targetH,
+    targetScale,
+    activeRois,
+    polygons,
+    hasPolyMask,
+    borderColor,
+    options,
+    coveredTarget,
+    buildings: newlyDetected,
+    yearLabel,
+    tileTag: 'Recorte',
+    disposeEmbeddingAfter: true,
+    maxSeedsForPass: 65,
+    isTiledPass: true,
+    onStatus,
+  })
+
+  return newlyDetected
 }
