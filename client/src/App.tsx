@@ -65,12 +65,17 @@ import {
   uid,
   utm23sToLatLon,
 } from '@/lib/geo-utils'
-import { detectBuildingsWithMobileSam } from '@/lib/mobilesam-onnx'
+import {
+  detectBuildingsInRegionWithMobileSam,
+  detectBuildingsWithMobileSam,
+  mergeAutoBoxesDeduplicated,
+} from '@/lib/mobilesam-onnx'
 import {
   DEFAULT_DETECTION_OPTIONS,
   analyzeConfidenceProfile,
   computeTemporalChanges,
   detectBuildingsInImage,
+  loadImage,
   renderAnnotatedDetectionImage,
   renderCleanBackgroundImage,
   renderCroppedPolygonBundle,
@@ -1469,6 +1474,197 @@ export default function App() {
       notify(
         `Enquadramento sincronizado nos ${updatedImages.length} anos do UGM ${activeItem.ugmNumber}/${activeItem.ugmYear} e edificações detectadas!`
       )
+    } finally {
+      setBusyMessage('')
+    }
+  }
+
+  /**
+   * Accumulative Multi-Year Region Detection:
+   * Runs high-res MobileSAM ONLY inside the framed zoomed-in viewport (vp) across ALL years
+   * of the active UGM, maps detections back to the full polygon canvas, MERGES & DEDUPLICATES
+   * them into each year's existing detections (never erasing prior parts or manual edits!),
+   * and synchronizes the temporal occupancy table & annotated prints automatically.
+   */
+  const handleAccumulateViewportDetect = async (
+    vp: CropViewport,
+    chosenBorder: BorderMaskColor
+  ): Promise<{ addedThisYear: number; totalThisYear: number; yearsUpdated: number }> => {
+    if (!activeItem || activeItem.histImages.length === 0) {
+      return { addedThisYear: 0, totalThisYear: 0, yearsUpdated: 0 }
+    }
+    const activeYearStr =
+      inspectorIdx !== null && activeItem.histImages[inspectorIdx]
+        ? String(activeItem.histImages[inspectorIdx].year)
+        : String(activeItem.histImages[0].year)
+
+    setBusyMessage(
+      `Detectando e acumulando neste recorte em ${activeItem.histImages.length} ano(s)...`
+    )
+    try {
+      const sortedImgs = [...activeItem.histImages].sort(
+        (a, b) => (parseInt(a.year, 10) || 0) - (parseInt(b.year, 10) || 0)
+      )
+
+      const updatedByYear = new Map<string, (typeof sortedImgs)[number]>()
+      const yearlyBuildingsForTemporal: Array<{
+        year: number
+        buildings: Awaited<ReturnType<typeof detectBuildingsInImage>>['buildings']
+        manualCount: number
+      }> = []
+
+      let addedThisYear = 0
+      let totalThisYear = 0
+
+      for (const img of sortedImgs) {
+        const masterSrc = img.fullDataUrl || img.dataUrl
+        const loaded = await loadImage(masterSrc)
+        const origW = loaded.naturalWidth || loaded.width || 960
+        const origH = loaded.naturalHeight || loaded.height || 600
+        const targetW = Math.min(960, origW)
+        const targetH = Math.round(origH * (targetW / Math.max(1, origW)))
+
+        const existingAuto = img.autoBoxes || []
+        const existingManual = img.manualShapes || []
+        const manualBoxes = existingManual
+          .filter((s) => s.countsAsBuilding && s.points.length >= 2)
+          .map((s) => {
+            let minX = targetW
+            let minY = targetH
+            let maxX = 0
+            let maxY = 0
+            for (const p of s.points) {
+              if (p.x < minX) minX = p.x
+              if (p.x > maxX) maxX = p.x
+              if (p.y < minY) minY = p.y
+              if (p.y > maxY) maxY = p.y
+            }
+            return {
+              x: minX,
+              y: minY,
+              w: Math.max(4, maxX - minX),
+              h: Math.max(4, maxY - minY),
+              confidence: 0.99,
+            }
+          })
+
+        const accumOpts = {
+          ...DEFAULT_DETECTION_OPTIONS,
+          minConfidence: detectMinConf,
+          minAreaPx: detectMinArea,
+          minRectangularity: detectMinRect,
+          minEdgeContrast: detectMinEdge,
+          enabledColors: detectColors,
+          borderColor: chosenBorder,
+          singlePolygonMode: true,
+        }
+
+        const newlyFound = await detectBuildingsInRegionWithMobileSam(
+          masterSrc,
+          vp,
+          targetW,
+          targetH,
+          img.year,
+          accumOpts,
+          (msg) => setBusyMessage(`Acumulando ${img.year}: ${msg}`),
+          [...existingAuto, ...manualBoxes]
+        )
+
+        const incomingAuto = newlyFound.map((b) => ({
+          x: b.x,
+          y: b.y,
+          w: b.w,
+          h: b.h,
+          confidence: b.confidence,
+          polygon: b.polygon,
+        }))
+
+        const { merged: mergedAuto, addedCount } = mergeAutoBoxesDeduplicated(
+          existingAuto,
+          incomingAuto
+        )
+        const manualBuildingCount = existingManual.filter((s) => s.countsAsBuilding).length
+        const finalTotal = mergedAuto.length + manualBuildingCount
+
+        if (String(img.year) === activeYearStr) {
+          addedThisYear = addedCount
+          totalThisYear = finalTotal
+        }
+
+        const cleanBgDataUrl =
+          img.cleanBgDataUrl || (await renderCleanBackgroundImage(masterSrc, []))
+        const annotatedDataUrl = await renderCompositeAnnotatedImage(
+          cleanBgDataUrl,
+          img.year,
+          mergedAuto,
+          existingManual,
+          img.footerNote || '',
+          true
+        )
+
+        const updatedEntry = {
+          ...img,
+          dataUrl: masterSrc,
+          fullDataUrl: masterSrc,
+          cropViewport: undefined,
+          cleanBgDataUrl,
+          annotatedDataUrl,
+          autoBoxes: mergedAuto,
+          detectedCount: finalTotal,
+        }
+        updatedByYear.set(String(img.year), updatedEntry)
+
+        const yrNum = parseInt(img.year, 10)
+        if (!Number.isNaN(yrNum)) {
+          yearlyBuildingsForTemporal.push({
+            year: yrNum,
+            buildings: mergedAuto.map((b) => ({
+              cx: (b.x + b.w * 0.5) / Math.max(1, targetW),
+              cy: (b.y + b.h * 0.5) / Math.max(1, targetH),
+              x: b.x,
+              y: b.y,
+              w: b.w,
+              h: b.h,
+              area: Math.round(b.w * b.h),
+              rectangularity: 0.8,
+              roofType: 'cinza' as const,
+              confidence: b.confidence,
+              polygon: b.polygon,
+            })),
+            manualCount: manualBuildingCount,
+          })
+        }
+      }
+
+      const rawTemporal = computeTemporalChanges(
+        yearlyBuildingsForTemporal.map((y) => ({ year: y.year, buildings: y.buildings }))
+      )
+      const manualByYear = new Map(
+        yearlyBuildingsForTemporal.map((y) => [y.year, y.manualCount])
+      )
+      const temporalRows = rawTemporal.map((r) => ({
+        ...r,
+        total: r.total + (manualByYear.get(r.year) || 0),
+      }))
+
+      const nextHist = activeItem.histImages.map(
+        (h) => updatedByYear.get(String(h.year)) || h
+      )
+
+      updateActiveItem((it) => ({
+        ...it,
+        histImages: nextHist,
+        occupancy: temporalRows.length > 0 ? temporalRows : it.occupancy,
+      }))
+
+      notify(
+        `+${addedThisYear} edificação(ões) acumulada(s) no ano ${activeYearStr} (Total: ${totalThisYear}) — sincronizado em ${sortedImgs.length} ano(s)!`
+      )
+      return {
+        addedThisYear,
+        totalThisYear,
+        yearsUpdated: sortedImgs.length,
+      }
     } finally {
       setBusyMessage('')
     }
@@ -3888,6 +4084,7 @@ export default function App() {
             initialViewport={curImg.cropViewport}
             defaultBorderColor={borderMaskColor}
             onSyncViewportAndDetect={handleSyncViewportAndDetect}
+            onAccumulateViewportDetect={handleAccumulateViewportDetect}
             cleanBgUrl={curImg.cleanBgDataUrl}
             initialAutoBoxes={curImg.autoBoxes}
             initialShapes={curImg.manualShapes}
