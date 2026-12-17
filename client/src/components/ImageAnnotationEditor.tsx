@@ -20,7 +20,11 @@ import {
   X,
 } from 'lucide-react'
 import type { ManualAnnotationShape } from '@/types/ugm'
-import { segmentClickWithMobileSam } from '@/lib/mobilesam-onnx'
+import {
+  detectBuildingsInRegionWithMobileSam,
+  mergeAutoBoxesDeduplicated,
+  segmentClickWithMobileSam,
+} from '@/lib/mobilesam-onnx'
 import type { BorderMaskColor } from '@/lib/building-detector'
 
 export type DrawTool =
@@ -415,6 +419,10 @@ interface ImageAnnotationEditorProps {
   initialViewport?: CropViewport
   defaultBorderColor?: BorderMaskColor
   onSyncViewportAndDetect?: (viewport: CropViewport, borderColor: BorderMaskColor) => Promise<void>
+  onAccumulateViewportDetect?: (
+    viewport: CropViewport,
+    borderColor: BorderMaskColor
+  ) => Promise<{ addedThisYear: number; totalThisYear: number; yearsUpdated: number } | void>
   cleanBgUrl?: string
   initialAutoBoxes?: AutoBoxItem[]
   initialShapes?: ManualAnnotationShape[]
@@ -443,6 +451,7 @@ export default function ImageAnnotationEditor({
   initialViewport,
   defaultBorderColor = 'none',
   onSyncViewportAndDetect,
+  onAccumulateViewportDetect,
   cleanBgUrl,
   initialAutoBoxes,
   initialShapes,
@@ -457,6 +466,7 @@ export default function ImageAnnotationEditor({
   onClose,
 }: ImageAnnotationEditorProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null)
   const bgImgRef = useRef<HTMLImageElement | null>(null)
   const labelInputRef = useRef<HTMLInputElement | null>(null)
   const loadedKeyRef = useRef<string>('')
@@ -475,6 +485,7 @@ export default function ImageAnnotationEditor({
   const [samStatus, setSamStatus] = useState<string>('')
   const [framingMode, setFramingMode] = useState<boolean>(false)
   const [frameBusy, setFrameBusy] = useState<boolean>(false)
+  const [frameAccumMsg, setFrameAccumMsg] = useState<string>('')
   const [frameBorderColor, setFrameBorderColor] = useState<BorderMaskColor>(defaultBorderColor)
   const [vpZoom, setVpZoom] = useState<number>(() =>
     initialViewport ? Math.max(1, Math.min(16, 1 / Math.max(0.06, initialViewport.w))) : 2.5
@@ -567,7 +578,7 @@ export default function ImageAnnotationEditor({
     CATEGORY_PRESETS.find((p) => p.key === category) || CATEGORY_PRESETS[0]
 
   useEffect(() => {
-    const loadKey = `${yearLabel}::${activeBgSrc}`
+    const loadKey = `${yearLabel}::${activeBgSrc}::${initialAutoBoxes?.length ?? 0}`
     if (loadedKeyRef.current === loadKey) return
     loadedKeyRef.current = loadKey
 
@@ -728,6 +739,84 @@ export default function ImageAnnotationEditor({
     }
   }
 
+  const getVisibleEditViewport = (): CropViewport => {
+    const container = scrollContainerRef.current
+    const canvas = canvasRef.current
+    if (!container || !canvas || zoom <= 100) {
+      return { x: 0, y: 0, w: 1, h: 1 }
+    }
+    const cRect = container.getBoundingClientRect()
+    const cvRect = canvas.getBoundingClientRect()
+    if (cvRect.width <= 1 || cvRect.height <= 1) {
+      return { x: 0, y: 0, w: 1, h: 1 }
+    }
+    const x0 = Math.max(0, Math.min(1, (cRect.left - cvRect.left) / cvRect.width))
+    const y0 = Math.max(0, Math.min(1, (cRect.top - cvRect.top) / cvRect.height))
+    const x1 = Math.max(x0 + 0.05, Math.min(1, (cRect.right - cvRect.left) / cvRect.width))
+    const y1 = Math.max(y0 + 0.05, Math.min(1, (cRect.bottom - cvRect.top) / cvRect.height))
+    return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+  }
+
+  const handleDetectVisibleArea = async () => {
+    if (samBusy) return
+    setSamBusy(true)
+    setSamStatus('Varrendo área visível em alta resolução com MobileSAM...')
+    try {
+      const visVp = getVisibleEditViewport()
+      const sourceUrl = !initialViewport && fullImageUrl ? fullImageUrl : activeBgSrc
+      // Include manual building shapes as already-covered boxes so we never duplicate clicked houses
+      const manualBoxes: AutoBoxItem[] = shapes
+        .filter((s) => s.countsAsBuilding && s.points.length >= 2)
+        .map((s) => {
+          let minX = imgSize.w
+          let minY = imgSize.h
+          let maxX = 0
+          let maxY = 0
+          for (const p of s.points) {
+            if (p.x < minX) minX = p.x
+            if (p.x > maxX) maxX = p.x
+            if (p.y < minY) minY = p.y
+            if (p.y > maxY) maxY = p.y
+          }
+          return { x: minX, y: minY, w: Math.max(4, maxX - minX), h: Math.max(4, maxY - minY), confidence: 0.99 }
+        })
+
+      const newlyFound = await detectBuildingsInRegionWithMobileSam(
+        sourceUrl,
+        visVp,
+        imgSize.w,
+        imgSize.h,
+        yearLabel,
+        { borderColor: frameBorderColor },
+        setSamStatus,
+        [...autoBoxes, ...manualBoxes]
+      )
+      const incomingBoxes: AutoBoxItem[] = newlyFound.map((b) => ({
+        x: b.x,
+        y: b.y,
+        w: b.w,
+        h: b.h,
+        confidence: b.confidence,
+        polygon: b.polygon,
+      }))
+      const { merged, addedCount } = mergeAutoBoxesDeduplicated(autoBoxes, incomingBoxes)
+      if (addedCount > 0) {
+        commitState(shapes, merged)
+        setSamStatus(
+          `+${addedCount} edificação(ões) acumulada(s) nesta área (Total: ${merged.length + manualBuildingCount}) — mova para outra parte do polígono e repita ou clique em Aplicar no Relatório.`
+        )
+      } else {
+        setSamStatus(
+          'Nenhuma nova edificação encontrada nesta área visível (tente dar zoom 200%–300% ou clique direto com MobileSAM 1 Clique).'
+        )
+      }
+    } catch (err) {
+      setSamStatus(`Erro na detecção da área visível: ${err instanceof Error ? err.message : String(err)}`)
+    } finally {
+      setSamBusy(false)
+    }
+  }
+
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const pt = getCanvasPos(e)
     if (tool === 'eraser') {
@@ -738,7 +827,19 @@ export default function ImageAnnotationEditor({
       if (samBusy) return
       setSamBusy(true)
       setSamStatus('Preparando MobileSAM ONNX...')
-      void segmentClickWithMobileSam(activeBgSrc, pt.x, pt.y, imgSize.w, imgSize.h, setSamStatus)
+      const visVp = getVisibleEditViewport()
+      const useHighResZoom =
+        !initialViewport && Boolean(fullImageUrl) && (visVp.w < 0.94 || visVp.h < 0.94)
+      const clickSrc = useHighResZoom ? fullImageUrl! : activeBgSrc
+      void segmentClickWithMobileSam(
+        clickSrc,
+        pt.x,
+        pt.y,
+        imgSize.w,
+        imgSize.h,
+        setSamStatus,
+        useHighResZoom ? visVp : undefined
+      )
         .then((res) => {
           if (res && res.polygon.length >= 3) {
             commitState(
@@ -1029,6 +1130,16 @@ export default function ImageAnnotationEditor({
               </button>
             ))}
 
+            <button
+              disabled={samBusy || framingMode}
+              onClick={() => void handleDetectVisibleArea()}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-emerald-600 bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold transition disabled:opacity-50"
+              title="Roda o MobileSAM automático na área visível do zoom atual e ACUMULA/SOMA as novas construções sem apagar as anteriores"
+            >
+              {samBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+              <span>+ Detectar Área Visível</span>
+            </button>
+
             {tool === 'polygon' && polyPoints.length >= 3 && (
               <button
                 onClick={finishPolygon}
@@ -1182,27 +1293,70 @@ export default function ImageAnnotationEditor({
                   <option value="none">Detectar na Imagem Inteira (enquadrada)</option>
                 </select>
               </div>
-              <button
-                disabled={frameBusy}
-                onClick={async () => {
-                  const vp = getClampedViewport(vpCenter.cx, vpCenter.cy, vpZoom)
-                  setFrameBusy(true)
-                  try {
-                    await onSyncViewportAndDetect(vp, frameBorderColor)
-                    loadedKeyRef.current = '' // force editor reload with freshly cropped & detected image!
-                    setFramingMode(false)
-                  } finally {
-                    setFrameBusy(false)
-                  }
-                }}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#00897B] hover:bg-[#007568] text-white font-bold text-xs disabled:opacity-50 shadow"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${frameBusy ? 'animate-spin' : ''}`} />
-                {frameBusy
-                  ? 'Sincronizando todos os anos e detectando...'
-                  : 'Sincronizar Todos os Anos & Detectar Aqui'}
-              </button>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {onAccumulateViewportDetect && (
+                  <button
+                    disabled={frameBusy}
+                    onClick={async () => {
+                      const vp = getClampedViewport(vpCenter.cx, vpCenter.cy, vpZoom)
+                      setFrameBusy(true)
+                      setFrameAccumMsg('Detectando e acumulando nesta área em todos os anos...')
+                      try {
+                        const summary = await onAccumulateViewportDetect(vp, frameBorderColor)
+                        loadedKeyRef.current = '' // sync updated accumulated boxes when returning to edit
+                        if (summary) {
+                          setFrameAccumMsg(
+                            `+${summary.addedThisYear} nova(s) neste ano (Total: ${summary.totalThisYear}) • Sincronizado em ${summary.yearsUpdated} ano(s)! Arraste para a próxima parte do polígono ou volte para Edição.`
+                          )
+                        } else {
+                          setFrameAccumMsg('Detecção acumulada e sincronizada em todos os anos!')
+                        }
+                      } finally {
+                        setFrameBusy(false)
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs disabled:opacity-50 shadow"
+                    title="Detecta edificações neste recorte aproximado e SOMA/ACUMULA no polígono inteiro em todos os anos, sem apagar o que já foi detectado em outras partes"
+                  >
+                    {frameBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+                    <span>+ Detectar e Acumular Aqui (Todos os Anos)</span>
+                  </button>
+                )}
+                <button
+                  disabled={frameBusy}
+                  onClick={async () => {
+                    const vp = getClampedViewport(vpCenter.cx, vpCenter.cy, vpZoom)
+                    setFrameBusy(true)
+                    setFrameAccumMsg('')
+                    try {
+                      await onSyncViewportAndDetect(vp, frameBorderColor)
+                      loadedKeyRef.current = '' // force editor reload with freshly cropped & detected image!
+                      setFramingMode(false)
+                    } finally {
+                      setFrameBusy(false)
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#00897B] hover:bg-[#007568] text-white font-bold text-xs disabled:opacity-50 shadow"
+                  title="Recorta todos os anos exatamente nesta janela e refaz a detecção do zero apenas aqui"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${frameBusy ? 'animate-spin' : ''}`} />
+                  {frameBusy
+                    ? 'Processando todos os anos...'
+                    : 'Recortar & Substituir Todos os Anos'}
+                </button>
+              </div>
             </div>
+            {frameAccumMsg && (
+              <div className="bg-indigo-950 text-indigo-100 px-3 py-1.5 text-[11px] font-semibold border-b border-indigo-700 flex items-center justify-between gap-2 shrink-0">
+                <span>{frameAccumMsg}</span>
+                <button
+                  onClick={() => setFramingMode(false)}
+                  className="px-2 py-0.5 rounded bg-amber-400 text-slate-900 font-bold text-[10px] hover:bg-amber-300 shrink-0"
+                >
+                  Ver Resultado na Edição
+                </button>
+              </div>
+            )}
             <div className="flex-1 flex items-center justify-center p-3 overflow-hidden">
               <canvas
                 ref={frameCanvasRef}
@@ -1243,7 +1397,7 @@ export default function ImageAnnotationEditor({
             </div>
           </div>
         ) : (
-        <div className="flex-1 overflow-auto bg-slate-900 p-3 flex items-start justify-center">
+        <div ref={scrollContainerRef} className="flex-1 overflow-auto bg-slate-900 p-3 flex items-start justify-center">
           <canvas
             ref={canvasRef}
             width={imgSize.w}
@@ -1283,8 +1437,10 @@ export default function ImageAnnotationEditor({
             />
           </div>
           <span className="text-[10px] text-slate-500">
-            {tool === 'mobilesam'
-              ? samStatus || 'Clique 1x no centro de qualquer telhado, galpão, desmatamento ou entulho (MobileSAM ONNX ~15ms/clique).'
+            {samStatus
+              ? samStatus
+              : tool === 'mobilesam'
+              ? 'Clique 1x no centro de qualquer telhado, galpão, desmatamento ou entulho (MobileSAM ONNX ~15ms/clique).'
               : tool === 'eraser'
               ? 'Clique sobre qualquer segmento automático, forma ou rótulo para apagar.'
               : tool === 'text'
