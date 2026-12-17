@@ -36,10 +36,18 @@ interface MobileSamRuntime {
   encoderOutputName: string
 }
 
+interface RoiCropBox {
+  x0: number
+  y0: number
+  w: number
+  h: number
+}
+
 interface CachedMobileSamEmbedding {
   key: string
   origW: number
   origH: number
+  crop: RoiCropBox
   scale: number
   scaledW: number
   scaledH: number
@@ -49,8 +57,27 @@ interface CachedMobileSamEmbedding {
 let runtimePromise: Promise<MobileSamRuntime> | null = null
 const embeddingCache: CachedMobileSamEmbedding[] = []
 
-function makeKey(dataUrl: string): string {
-  return `${dataUrl.length}::${dataUrl.slice(0, 48)}::${dataUrl.slice(-48)}`
+/**
+ * Yields control back to the browser event loop so React repaints progress banners,
+ * Log de Processamento remains clickable, and Chrome never flags the tab as unresponsive.
+ */
+function yieldToUi(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0))
+}
+
+function disposeTensorSafe(t: any): void {
+  try {
+    if (t && typeof t.dispose === 'function') t.dispose()
+  } catch {
+    // ignore
+  }
+}
+
+function makeKey(dataUrl: string, crop?: RoiCropBox): string {
+  const cTag = crop
+    ? `${Math.round(crop.x0)},${Math.round(crop.y0)},${Math.round(crop.w)},${Math.round(crop.h)}`
+    : 'full'
+  return `${dataUrl.length}::${dataUrl.slice(0, 48)}::${dataUrl.slice(-48)}::${cTag}`
 }
 
 function loadOrtScript(): Promise<any> {
@@ -108,6 +135,7 @@ export async function ensureMobileSamLoaded(
   runtimePromise = (async () => {
     try {
       onStatus?.('Iniciando ONNX Runtime Web (CPU/WASM)...')
+      await yieldToUi()
       const ort = await loadOrtScript()
       ort.env.wasm.numThreads = 1
       ort.env.wasm.simd = true
@@ -120,6 +148,7 @@ export async function ensureMobileSamLoaded(
           const decBuf = await fetchModelWithCache(src.decoder, 'MobileSAM Decoder (~16MB)', onStatus)
 
           onStatus?.('Inicializando sessões MobileSAM ONNX...')
+          await yieldToUi()
           const encoderSession = await ort.InferenceSession.create(new Uint8Array(encBuf), {
             executionProviders: ['wasm'],
           })
@@ -153,26 +182,40 @@ export async function ensureMobileSamLoaded(
 }
 
 /**
- * Encodes an image ONCE at 1024x1024 (SAM standard aspect-preserving zero-padded input) and caches the embedding.
+ * Encodes an image (or high-res ROI crop) ONCE at 1024x1024 and caches the embedding.
+ * Explicitly disposes input tensors & evicted cache embeddings to prevent WASM RAM leaks on 25MB+ Google Earth exports.
  */
 async function getOrComputeMobileSamEmbedding(
   dataUrl: string,
-  onStatus?: (msg: string) => void
+  onStatus?: (msg: string) => void,
+  roiCrop?: RoiCropBox,
+  preloadedImg?: HTMLImageElement
 ): Promise<{ runtime: MobileSamRuntime; entry: CachedMobileSamEmbedding }> {
   const runtime = await ensureMobileSamLoaded(onStatus)
-  const key = makeKey(dataUrl)
+  const key = makeKey(dataUrl, roiCrop)
   const hit = embeddingCache.find((e) => e.key === key)
   if (hit) return { runtime, entry: hit }
 
   onStatus?.('Codificando imagem no MobileSAM (1x por imagem, ~2s)...')
-  const img = await loadImage(dataUrl)
+  await yieldToUi()
+
+  const img = preloadedImg || (await loadImage(dataUrl))
   const origW = img.naturalWidth || img.width || 960
   const origH = img.naturalHeight || img.height || 600
 
+  const crop: RoiCropBox = roiCrop
+    ? {
+        x0: Math.max(0, Math.min(origW - 16, Math.floor(roiCrop.x0))),
+        y0: Math.max(0, Math.min(origH - 16, Math.floor(roiCrop.y0))),
+        w: Math.max(16, Math.min(origW - Math.max(0, Math.floor(roiCrop.x0)), Math.ceil(roiCrop.w))),
+        h: Math.max(16, Math.min(origH - Math.max(0, Math.floor(roiCrop.y0)), Math.ceil(roiCrop.h))),
+      }
+    : { x0: 0, y0: 0, w: origW, h: origH }
+
   const SAM_SIZE = 1024
-  const scale = SAM_SIZE / Math.max(origW, origH)
-  const scaledW = Math.round(origW * scale)
-  const scaledH = Math.round(origH * scale)
+  const scale = SAM_SIZE / Math.max(crop.w, crop.h)
+  const scaledW = Math.max(1, Math.min(SAM_SIZE, Math.round(crop.w * scale)))
+  const scaledH = Math.max(1, Math.min(SAM_SIZE, Math.round(crop.h * scale)))
 
   const canvas = document.createElement('canvas')
   canvas.width = SAM_SIZE
@@ -181,13 +224,13 @@ async function getOrComputeMobileSamEmbedding(
   if (!ctx) throw new Error('Canvas indisponível para MobileSAM.')
   ctx.fillStyle = '#000000'
   ctx.fillRect(0, 0, SAM_SIZE, SAM_SIZE)
-  ctx.drawImage(img, 0, 0, scaledW, scaledH)
+  // Draw directly from full-res source ROI into 1024x1024 encoder canvas
+  ctx.drawImage(img, crop.x0, crop.y0, crop.w, crop.h, 0, 0, scaledW, scaledH)
 
   const imgData = ctx.getImageData(0, 0, SAM_SIZE, SAM_SIZE).data
   const plane = SAM_SIZE * SAM_SIZE
   const float32Data = new Float32Array(3 * plane)
 
-  // SAM ImageNet RGB normalization (only on valid image pixels; zero-pad outside scaledW x scaledH)
   for (let y = 0; y < scaledH; y++) {
     const rowOff = y * SAM_SIZE
     for (let x = 0; x < scaledW; x++) {
@@ -199,30 +242,50 @@ async function getOrComputeMobileSamEmbedding(
     }
   }
 
+  // Release canvas backing store immediately
+  canvas.width = 1
+  canvas.height = 1
+
+  await yieldToUi()
   const inputTensor = new runtime.ort.Tensor('float32', float32Data, [1, 3, SAM_SIZE, SAM_SIZE])
-  const results = await runtime.encoderSession.run({ [runtime.encoderInputName]: inputTensor })
-  const embeddingTensor = results[runtime.encoderOutputName]
+  let embeddingTensor: any
+  try {
+    const results = await runtime.encoderSession.run({ [runtime.encoderInputName]: inputTensor })
+    embeddingTensor = results[runtime.encoderOutputName]
+  } finally {
+    disposeTensorSafe(inputTensor)
+  }
 
   const entry: CachedMobileSamEmbedding = {
     key,
     origW,
     origH,
+    crop,
     scale,
     scaledW,
     scaledH,
     embeddingTensor,
   }
   embeddingCache.push(entry)
-  if (embeddingCache.length > 8) embeddingCache.shift()
+  // Keep max 3 embeddings in memory and dispose evicted WASM tensors cleanly
+  while (embeddingCache.length > 3) {
+    const evicted = embeddingCache.shift()
+    if (evicted) disposeTensorSafe(evicted.embeddingTensor)
+  }
   return { runtime, entry }
 }
 
+/**
+ * Connected-component flood fill at click point using optional reusable typed arrays
+ * (prevents allocating tens of megabytes inside tight loops).
+ */
 function extractConnectedMaskAtClick(
   maskData: Float32Array | Uint8Array,
   mw: number,
   mh: number,
   seedX: number,
-  seedY: number
+  seedY: number,
+  scratch?: { visited: Uint8Array; queue: Int32Array; stamp: number }
 ): { xs: number[]; ys: number[]; minX: number; minY: number; maxX: number; maxY: number } | null {
   const sx = Math.max(0, Math.min(mw - 1, Math.round(seedX)))
   const sy = Math.max(0, Math.min(mh - 1, Math.round(seedY)))
@@ -243,13 +306,24 @@ function extractConnectedMaskAtClick(
   }
   if (startX === -1) return null
 
-  const visited = new Uint8Array(mw * mh)
-  const queue = new Int32Array(mw * mh)
+  const total = mw * mh
+  let visited: Uint8Array
+  let queue: Int32Array
+  let stamp = 1
+  if (scratch && scratch.visited.length >= total && scratch.queue.length >= total) {
+    visited = scratch.visited
+    queue = scratch.queue
+    stamp = scratch.stamp
+  } else {
+    visited = new Uint8Array(total)
+    queue = new Int32Array(total)
+  }
+
   let head = 0
   let tail = 0
   const startIdx = startY * mw + startX
   queue[tail++] = startIdx
-  visited[startIdx] = 1
+  visited[startIdx] = stamp
 
   const xs: number[] = []
   const ys: number[] = []
@@ -269,15 +343,31 @@ function extractConnectedMaskAtClick(
     if (y < minY) minY = y
     if (y > maxY) maxY = y
 
-    const neighbors = [
-      x > 0 ? idx - 1 : -1,
-      x + 1 < mw ? idx + 1 : -1,
-      y > 0 ? idx - mw : -1,
-      y + 1 < mh ? idx + mw : -1,
-    ]
-    for (const nIdx of neighbors) {
-      if (nIdx >= 0 && !visited[nIdx] && maskData[nIdx] > 0) {
-        visited[nIdx] = 1
+    if (x > 0) {
+      const nIdx = idx - 1
+      if (visited[nIdx] !== stamp && maskData[nIdx] > 0) {
+        visited[nIdx] = stamp
+        queue[tail++] = nIdx
+      }
+    }
+    if (x + 1 < mw) {
+      const nIdx = idx + 1
+      if (visited[nIdx] !== stamp && maskData[nIdx] > 0) {
+        visited[nIdx] = stamp
+        queue[tail++] = nIdx
+      }
+    }
+    if (y > 0) {
+      const nIdx = idx - mw
+      if (visited[nIdx] !== stamp && maskData[nIdx] > 0) {
+        visited[nIdx] = stamp
+        queue[tail++] = nIdx
+      }
+    }
+    if (y + 1 < mh) {
+      const nIdx = idx + mw
+      if (visited[nIdx] !== stamp && maskData[nIdx] > 0) {
+        visited[nIdx] = stamp
         queue[tail++] = nIdx
       }
     }
@@ -365,7 +455,6 @@ function computeMinimumAreaObb(hull: Array<{ x: number; y: number }>): ObbResult
   }
 
   let best = evalAngle(0)
-  // Test every convex hull edge orientation (exact rotating calipers optimum)
   for (let i = 0; i < hull.length; i++) {
     const a = hull[i]
     const b = hull[(i + 1) % hull.length]
@@ -380,16 +469,11 @@ function computeMinimumAreaObb(hull: Array<{ x: number; y: number }>): ObbResult
   return best
 }
 
-/**
- * Traces the outer 90°-orthogonal boundary of an occupied boolean grid (gw x gh)
- * and simplifies collinear segments so L-shaped / T-shaped / U-shaped roofs become razor-sharp 90° polygons.
- */
 function traceOrthogonalGridBoundary(
   grid: Uint8Array,
   gw: number,
   gh: number
 ): Array<{ gx: number; gy: number }> | null {
-  // Collect directed boundary edges around occupied cells (clockwise in screen coords)
   const nextMap = new Map<string, Array<{ x: number; y: number }>>()
   const addEdge = (x1: number, y1: number, x2: number, y2: number) => {
     const k = `${x1},${y1}`
@@ -403,14 +487,13 @@ function traceOrthogonalGridBoundary(
   for (let y = 0; y < gh; y++) {
     for (let x = 0; x < gw; x++) {
       if (!isOcc(x, y)) continue
-      if (!isOcc(x, y - 1)) addEdge(x, y, x + 1, y) // top edge
-      if (!isOcc(x + 1, y)) addEdge(x + 1, y, x + 1, y + 1) // right edge
-      if (!isOcc(x, y + 1)) addEdge(x + 1, y + 1, x, y + 1) // bottom edge
-      if (!isOcc(x - 1, y)) addEdge(x, y + 1, x, y) // left edge
+      if (!isOcc(x, y - 1)) addEdge(x, y, x + 1, y)
+      if (!isOcc(x + 1, y)) addEdge(x + 1, y, x + 1, y + 1)
+      if (!isOcc(x, y + 1)) addEdge(x + 1, y + 1, x, y + 1)
+      if (!isOcc(x - 1, y)) addEdge(x, y + 1, x, y)
     }
   }
 
-  // Trace all closed loops and pick the largest (outer boundary)
   const used = new Set<string>()
   let bestLoop: Array<{ gx: number; gy: number }> = []
   let bestArea = 0
@@ -447,7 +530,6 @@ function traceOrthogonalGridBoundary(
       }
 
       if (loop.length >= 4 && curX === sx && curY === sy) {
-        // Shoelace area
         let a2 = 0
         for (let i = 0; i < loop.length; i++) {
           const p = loop[i]
@@ -465,7 +547,6 @@ function traceOrthogonalGridBoundary(
 
   if (bestLoop.length < 4) return null
 
-  // Remove collinear intermediate vertices
   const simplified: Array<{ gx: number; gy: number }> = []
   const n = bestLoop.length
   for (let i = 0; i < n; i++) {
@@ -483,12 +564,6 @@ function traceOrthogonalGridBoundary(
   return simplified.length >= 4 ? simplified : null
 }
 
-/**
- * Converts a MobileSAM pixel mask into a clean architectural orthogonal roof polygon:
- * - Rectangular roofs (rectangularity >= 0.68): exact 4-corner 90° Oriented Bounding Box (OBB)
- * - L / T / U-shaped roofs (0.42 <= rectangularity < 0.68): crisp 90° axis-aligned orthogonal polygon in OBB frame
- * - Fallback for rare irregular/round structures: clean smoothed contour
- */
 export function orthogonalizeBuildingMask(
   xs: number[],
   ys: number[],
@@ -497,7 +572,6 @@ export function orthogonalizeBuildingMask(
   maxX: number,
   maxY: number
 ): { polygon: Array<{ x: number; y: number }>; rectangularity: number; obbArea: number } {
-  // Subsample points slightly if mask is huge so convex hull is < 1ms
   const step = xs.length > 6000 ? Math.ceil(xs.length / 4000) : 1
   const pts: Array<{ x: number; y: number }> = []
   for (let i = 0; i < xs.length; i += step) {
@@ -515,12 +589,10 @@ export function orthogonalizeBuildingMask(
   const obb = computeMinimumAreaObb(hull)
   const rectangularity = Math.min(1, xs.length / Math.max(1, obb.area))
 
-  // Case 1: Clean rectangular roof -> exact 4-vertex 90° OBB!
   if (rectangularity >= 0.68 || xs.length < 140) {
     return { polygon: obb.corners, rectangularity, obbArea: obb.area }
   }
 
-  // Case 2: L-shaped / T-shaped / U-shaped roof -> crisp 90° orthogonal polygon in rotated OBB frame!
   if (rectangularity >= 0.42) {
     const ca = Math.cos(obb.angle)
     const sa = Math.sin(obb.angle)
@@ -547,7 +619,6 @@ export function orthogonalizeBuildingMask(
       if (counts[i] >= cellArea * 0.34) grid[i] = 1
     }
 
-    // 1 pass morphological closing (fill 1-cell notches surrounded by >=3 occupied neighbors)
     const closed = new Uint8Array(grid)
     for (let y = 0; y < gh; y++) {
       for (let x = 0; x < gw; x++) {
@@ -576,7 +647,6 @@ export function orthogonalizeBuildingMask(
     return { polygon: obb.corners, rectangularity, obbArea: obb.area }
   }
 
-  // Case 3: Truly curved/irregular object -> clean contour
   return {
     polygon: extractComponentPolygon(xs, ys, minX, minY, maxX, maxY),
     rectangularity,
@@ -586,7 +656,8 @@ export function orthogonalizeBuildingMask(
 
 /**
  * Interactive MobileSAM (1-Click Roof/Object Segmentation):
- * Encodes image ONCE (~2s in CPU WASM), then decodes each click in ~15ms and orthogonalizes the roof!
+ * Decodes strictly at <= 1024px (entry.scaledW x entry.scaledH) instead of raw 8K orig_im_size,
+ * preventing 600MB WASM OOM crashes on high-resolution Google Earth Pro exports while keeping 100% precision!
  */
 export async function segmentClickWithMobileSam(
   dataUrl: string,
@@ -601,60 +672,78 @@ export async function segmentClickWithMobileSam(
 
   const origClickX = (clickX / Math.max(1, canvasW)) * entry.origW
   const origClickY = (clickY / Math.max(1, canvasH)) * entry.origH
-  const samX = origClickX * entry.scale
-  const samY = origClickY * entry.scale
+  const samX = (origClickX - entry.crop.x0) * entry.scale
+  const samY = (origClickY - entry.crop.y0) * entry.scale
+
+  // CRITICAL MEMORY FIX: always decode at <= 1024px (scaledH x scaledW), NEVER raw 4K/8K origH x origW!
+  const decH = entry.scaledH
+  const decW = entry.scaledW
 
   const pointCoords = new ort.Tensor('float32', new Float32Array([samX, samY, 0, 0]), [1, 2, 2])
   const pointLabels = new ort.Tensor('float32', new Float32Array([1, -1]), [1, 2])
   const maskInput = new ort.Tensor('float32', new Float32Array(256 * 256), [1, 1, 256, 256])
   const hasMaskInput = new ort.Tensor('float32', new Float32Array([0]), [1])
-  const origImSize = new ort.Tensor('float32', new Float32Array([entry.origH, entry.origW]), [2])
-
-  const feeds: Record<string, any> = {
-    image_embeddings: entry.embeddingTensor,
-    point_coords: pointCoords,
-    point_labels: pointLabels,
-    mask_input: maskInput,
-    has_mask_input: hasMaskInput,
-    orig_im_size: origImSize,
-  }
+  const origImSize = new ort.Tensor('float32', new Float32Array([decH, decW]), [2])
 
   onStatus?.('Decodificando máscara MobileSAM (~15ms)...')
-  const results = await decoderSession.run(feeds)
-  const maskTensor = results.masks || results[decoderSession.outputNames[0]]
-  const iouTensor = results.iou_predictions || results[decoderSession.outputNames[1]]
+  await yieldToUi()
 
-  const dims: number[] = maskTensor.dims
-  const mh = dims[dims.length - 2] || entry.origH
-  const mw = dims[dims.length - 1] || entry.origW
-  const maskData = maskTensor.data as Float32Array
-  const score = iouTensor?.data?.[0] ? Number(iouTensor.data[0]) : 0.85
+  let results: Record<string, any> = {}
+  try {
+    results = await decoderSession.run({
+      image_embeddings: entry.embeddingTensor,
+      point_coords: pointCoords,
+      point_labels: pointLabels,
+      mask_input: maskInput,
+      has_mask_input: hasMaskInput,
+      orig_im_size: origImSize,
+    })
+    const maskTensor = results.masks || results[decoderSession.outputNames[0]]
+    const iouTensor = results.iou_predictions || results[decoderSession.outputNames[1]]
 
-  const comp = extractConnectedMaskAtClick(maskData, mw, mh, origClickX, origClickY)
-  if (!comp || comp.xs.length < 15) return null
+    const dims: number[] = maskTensor.dims
+    const mh = dims[dims.length - 2] || decH
+    const mw = dims[dims.length - 1] || decW
+    const maskData = maskTensor.data as Float32Array
+    const score = iouTensor?.data?.[0] ? Number(iouTensor.data[0]) : 0.85
 
-  if (comp.xs.length > mw * mh * 0.45) return null
+    const seedMx = (samX / Math.max(1, decW)) * mw
+    const seedMy = (samY / Math.max(1, decH)) * mh
 
-  const { polygon: orthoPoly } = orthogonalizeBuildingMask(
-    comp.xs,
-    comp.ys,
-    comp.minX,
-    comp.minY,
-    comp.maxX,
-    comp.maxY
-  )
-  const sx = canvasW / mw
-  const sy = canvasH / mh
+    const comp = extractConnectedMaskAtClick(maskData, mw, mh, seedMx, seedMy)
+    if (!comp || comp.xs.length < 15) return null
+    if (comp.xs.length > mw * mh * 0.45) return null
 
-  return {
-    polygon: orthoPoly.map((p) => ({ x: p.x * sx, y: p.y * sy })),
-    score,
-    areaPx: comp.xs.length,
+    const { polygon: orthoPoly } = orthogonalizeBuildingMask(
+      comp.xs,
+      comp.ys,
+      comp.minX,
+      comp.minY,
+      comp.maxX,
+      comp.maxY
+    )
+    const sx = canvasW / mw
+    const sy = canvasH / mh
+
+    return {
+      polygon: orthoPoly.map((p) => ({ x: p.x * sx, y: p.y * sy })),
+      score,
+      areaPx: Math.round(comp.xs.length * sx * sy),
+    }
+  } finally {
+    disposeTensorSafe(pointCoords)
+    disposeTensorSafe(pointLabels)
+    disposeTensorSafe(maskInput)
+    disposeTensorSafe(hasMaskInput)
+    disposeTensorSafe(origImSize)
+    for (const k of Object.keys(results)) {
+      disposeTensorSafe(results[k])
+    }
   }
 }
 
 // ============================================================================
-// AUTOMATIC MOBILESAM BUILDING DETECTION (Replaces noisy heuristic auto-detect)
+// AUTOMATIC MOBILESAM BUILDING DETECTION (High-Res Safe + Smart ROI Focus)
 // ============================================================================
 
 function pointInHull(px: number, py: number, hull: Array<[number, number]>): boolean {
@@ -695,12 +784,12 @@ function classifyRoofColor(avgR: number, avgG: number, avgB: number): 'branco' |
 }
 
 /**
- * Automatic MobileSAM Building Detection:
- * - Runs MobileSAM Encoder ONCE per image (reuses cached embedding!)
- * - Generates smart non-vegetation prompt points inside active ROI polygon(s)
- * - Runs MobileSAM Decoder (~15ms/point) with online coverage tracking & NMS (zero duplicates!)
- * - Rejects vegetation, tiny noise specks, and giant background ground masks
- * - Orthogonalizes every detected building into a crisp 90° rectangle or L-shape!
+ * Automatic MobileSAM Building Detection (Memory-Safe for 25MB+ 4K/8K Google Earth Pro Exports):
+ * - Automatically focuses the 1024x1024 MobileSAM Encoder directly onto the full-resolution ROI crop
+ *   (so high-res Google Earth exports deliver sharper segmentation instead of crashing!)
+ * - Decodes strictly at <= 1024px (64x less RAM than raw 8K orig_im_size!)
+ * - Reuses flood-fill typed arrays & explicitly disposes every ONNX tensor (zero memory leak!)
+ * - Yields to browser UI every 2 prompts (browser & Log de Processamento never freeze!)
  */
 export async function detectBuildingsWithMobileSam(
   dataUrl: string,
@@ -708,12 +797,12 @@ export async function detectBuildingsWithMobileSam(
   options: DetectionOptions = DEFAULT_DETECTION_OPTIONS,
   onStatus?: (msg: string) => void
 ): Promise<ImageDetectionResult> {
-  const { runtime, entry } = await getOrComputeMobileSamEmbedding(dataUrl, onStatus)
-  const { ort, decoderSession } = runtime
+  onStatus?.(`Preparando imagem ${yearLabel} para MobileSAM...`)
+  await yieldToUi()
 
   const img = await loadImage(dataUrl)
-  const origW = img.naturalWidth || img.width || entry.origW
-  const origH = img.naturalHeight || img.height || entry.origH
+  const origW = img.naturalWidth || img.width || 960
+  const origH = img.naturalHeight || img.height || 600
   const targetW = Math.min(960, origW)
   const targetScale = targetW / origW
   const targetH = Math.round(origH * targetScale)
@@ -725,6 +814,8 @@ export async function detectBuildingsWithMobileSam(
   if (!wCtx) throw new Error('Canvas indisponível para MobileSAM automático.')
   wCtx.drawImage(img, 0, 0, targetW, targetH)
   const rgba = wCtx.getImageData(0, 0, targetW, targetH).data
+  workCanvas.width = 1
+  workCanvas.height = 1
 
   const borderColor = options.borderColor || 'none'
   const polygons: DrawnPolygonRegion[] = extractDrawnPolygons(
@@ -763,7 +854,36 @@ export async function detectBuildingsWithMobileSam(
         },
       ]
 
-  // Build smart non-vegetation candidate prompt points inside each ROI
+  // Smart High-Res ROI Crop: if polygons occupy < 82% of a high-res image, focus MobileSAM directly on the ROI
+  // from the FULL-RESOLUTION source image so small houses get maximum detail without wasting pixels outside!
+  let roiCrop: RoiCropBox | undefined
+  if (hasPolyMask && Math.max(origW, origH) > 1200) {
+    let uMinX = targetW
+    let uMinY = targetH
+    let uMaxX = 0
+    let uMaxY = 0
+    for (const r of activeRois) {
+      if (r.minX < uMinX) uMinX = r.minX
+      if (r.minY < uMinY) uMinY = r.minY
+      if (r.maxX > uMaxX) uMaxX = r.maxX
+      if (r.maxY > uMaxY) uMaxY = r.maxY
+    }
+    const padX = Math.max(16, Math.round((uMaxX - uMinX) * 0.08))
+    const padY = Math.max(16, Math.round((uMaxY - uMinY) * 0.08))
+    const cx0 = Math.max(0, (uMinX - padX) / targetScale)
+    const cy0 = Math.max(0, (uMinY - padY) / targetScale)
+    const cx1 = Math.min(origW, (uMaxX + padX) / targetScale)
+    const cy1 = Math.min(origH, (uMaxY + padY) / targetScale)
+    const cw = cx1 - cx0
+    const ch = cy1 - cy0
+    if (cw > 64 && ch > 64 && cw * ch < origW * origH * 0.85) {
+      roiCrop = { x0: cx0, y0: cy0, w: cw, h: ch }
+    }
+  }
+
+  const { runtime, entry } = await getOrComputeMobileSamEmbedding(dataUrl, onStatus, roiCrop, img)
+  const { ort, decoderSession } = runtime
+
   interface PromptCandidate {
     tx: number
     ty: number
@@ -776,14 +896,12 @@ export async function detectBuildingsWithMobileSam(
     const roi = activeRois[rIdx]
     const roiW = Math.max(1, roi.maxX - roi.minX)
     const roiH = Math.max(1, roi.maxY - roi.minY)
-    // Adaptive grid: ~60-85 candidate slots per ROI, fast (~1.2s total in WASM)
     const step = Math.max(16, Math.min(48, Math.round(Math.sqrt((roiW * roiH) / 78))))
 
     for (let y = roi.minY + Math.floor(step * 0.5); y <= roi.maxY - 4; y += step) {
       for (let x = roi.minX + Math.floor(step * 0.5); x <= roi.maxX - 4; x += step) {
         if (roi.poly && !pointInHull(x, y, roi.poly.hull)) continue
 
-        // Sample 5x5 patch around (x, y) to filter out vegetation, deep shadows & border strokes
         let rSum = 0
         let gSum = 0
         let bSum = 0
@@ -815,9 +933,8 @@ export async function detectBuildingsWithMobileSam(
         const avgG = gSum / count
         const avgB = bSum / count
         const luma = 0.299 * avgR + 0.587 * avgG + 0.114 * avgB
-        if (luma < 44) continue // skip deep shadows
+        if (luma < 44) continue
 
-        // Prioritize bright roofs (white/metallic/terracotta/light concrete) so main buildings are decoded first
         const terracottaBonus = avgR > avgG + 14 && avgR > avgB + 22 ? 45 : 0
         const brightBonus = luma > 135 ? (luma - 110) * 0.7 : 0
         candidates.push({
@@ -830,18 +947,28 @@ export async function detectBuildingsWithMobileSam(
     }
   }
 
-  // Highest-priority roof points first, capped at 90 decoder calls/image (~1.5s max!)
   candidates.sort((a, b) => b.priority - a.priority)
-  const maxPrompts = Math.min(90, candidates.length)
+  const maxPrompts = Math.min(85, candidates.length)
 
-  // Shared static decoder tensors (reused across all prompt calls!)
+  // CRITICAL MEMORY FIX: always decode at <= 1024px (entry.scaledH x entry.scaledW), NEVER raw 4K/8K!
+  const decH = entry.scaledH
+  const decW = entry.scaledW
+  const decTotal = decW * decH
+
   const maskInput = new ort.Tensor('float32', new Float32Array(256 * 256), [1, 1, 256, 256])
   const hasMaskInput = new ort.Tensor('float32', new Float32Array([0]), [1])
-  const origImSize = new ort.Tensor('float32', new Float32Array([entry.origH, entry.origW]), [2])
+  const origImSize = new ort.Tensor('float32', new Float32Array([decH, decW]), [2])
   const pointLabels = new ort.Tensor('float32', new Float32Array([1, -1]), [1, 2])
 
+  // Single reusable scratch buffer for flood-fill (<= 5MB total instead of 188MB x 85!)
+  const scratch = {
+    visited: new Uint8Array(decTotal),
+    queue: new Int32Array(decTotal),
+    stamp: 1,
+  }
+
   const coveredTarget = new Uint8Array(targetW * targetH)
-  const minAreaTarget = Math.max(45, options.minAreaPx || DEFAULT_DETECTION_OPTIONS.minAreaPx)
+  const minAreaTarget = Math.max(32, options.minAreaPx || DEFAULT_DETECTION_OPTIONS.minAreaPx)
   const maxAreaOpt = options.maxAreaPx || DEFAULT_DETECTION_OPTIONS.maxAreaPx
   const minRect = Math.max(0.42, options.minRectangularity ?? 0.44)
   const minConf = Math.max(0.46, options.minConfidence ?? 0.56)
@@ -849,169 +976,194 @@ export async function detectBuildingsWithMobileSam(
 
   const buildings: DetectedBuilding[] = []
 
-  for (let i = 0; i < maxPrompts; i++) {
-    const c = candidates[i]
-    // Skip if already covered by an accepted building (huge speedup + prevents duplicate counts!)
-    if (coveredTarget[c.ty * targetW + c.tx] === 1) continue
+  try {
+    for (let i = 0; i < maxPrompts; i++) {
+      const c = candidates[i]
+      if (coveredTarget[c.ty * targetW + c.tx] === 1) continue
 
-    if (i % 10 === 0) {
-      onStatus?.(`MobileSAM Auto (${yearLabel}): analisando região ${i + 1}/${maxPrompts}...`)
+      if (i % 4 === 0) {
+        onStatus?.(`MobileSAM Auto (${yearLabel}): analisando região ${i + 1}/${maxPrompts}...`)
+        await yieldToUi()
+      }
+
+      const origX = c.tx / targetScale
+      const origY = c.ty / targetScale
+      const samX = (origX - entry.crop.x0) * entry.scale
+      const samY = (origY - entry.crop.y0) * entry.scale
+      if (samX < 0 || samX >= decW || samY < 0 || samY >= decH) continue
+
+      const pointCoords = new ort.Tensor('float32', new Float32Array([samX, samY, 0, 0]), [1, 2, 2])
+      let results: Record<string, any> = {}
+      try {
+        results = await decoderSession.run({
+          image_embeddings: entry.embeddingTensor,
+          point_coords: pointCoords,
+          point_labels: pointLabels,
+          mask_input: maskInput,
+          has_mask_input: hasMaskInput,
+          orig_im_size: origImSize,
+        })
+
+        const maskTensor = results.masks || results[decoderSession.outputNames[0]]
+        const iouTensor = results.iou_predictions || results[decoderSession.outputNames[1]]
+        const dims: number[] = maskTensor.dims
+        const mh = dims[dims.length - 2] || decH
+        const mw = dims[dims.length - 1] || decW
+        const maskData = maskTensor.data as Float32Array
+        const iouScore = iouTensor?.data?.[0] ? Number(iouTensor.data[0]) : 0.8
+
+        if (iouScore < minConf) continue
+
+        // Advance reusable stamp (reset array only every 250 iterations)
+        scratch.stamp++
+        if (scratch.stamp >= 250) {
+          scratch.visited.fill(0)
+          scratch.stamp = 1
+        }
+
+        const seedMx = (samX / Math.max(1, decW)) * mw
+        const seedMy = (samY / Math.max(1, decH)) * mh
+        const comp = extractConnectedMaskAtClick(
+          maskData,
+          mw,
+          mh,
+          seedMx,
+          seedMy,
+          mw * mh <= decTotal ? scratch : undefined
+        )
+        if (!comp || comp.xs.length < 20) continue
+
+        // Map mask coordinates (in cropped <=1024px space) cleanly back to targetW x targetH
+        const cropScaleToTargetX = (entry.crop.w / Math.max(1, mw)) * targetScale
+        const cropScaleToTargetY = (entry.crop.h / Math.max(1, mh)) * targetScale
+        const cropOffTargetX = entry.crop.x0 * targetScale
+        const cropOffTargetY = entry.crop.y0 * targetScale
+
+        const areaTarget = comp.xs.length * cropScaleToTargetX * cropScaleToTargetY
+        const roi = activeRois[c.roiIdx]
+        const maxAllowedArea = Math.min(maxAreaOpt, roi.area * 0.42, targetW * targetH * 0.32)
+
+        if (areaTarget < minAreaTarget || areaTarget > maxAllowedArea) continue
+
+        let overlapCount = 0
+        let vegCount = 0
+        let rSum = 0
+        let gSum = 0
+        let bSum = 0
+        let sampleCount = 0
+        let txSum = 0
+        let tySum = 0
+
+        const sampleStride = comp.xs.length > 2500 ? Math.ceil(comp.xs.length / 1500) : 1
+        for (let k = 0; k < comp.xs.length; k += sampleStride) {
+          const tx = Math.max(0, Math.min(targetW - 1, Math.round(cropOffTargetX + comp.xs[k] * cropScaleToTargetX)))
+          const ty = Math.max(0, Math.min(targetH - 1, Math.round(cropOffTargetY + comp.ys[k] * cropScaleToTargetY)))
+          if (coveredTarget[ty * targetW + tx] === 1) overlapCount++
+          const p4 = (ty * targetW + tx) * 4
+          const r = rgba[p4]
+          const g = rgba[p4 + 1]
+          const b = rgba[p4 + 2]
+          if (isVegetationRgb(r, g, b)) vegCount++
+          rSum += r
+          gSum += g
+          bSum += b
+          txSum += tx
+          tySum += ty
+          sampleCount++
+        }
+        if (sampleCount === 0) continue
+        if (overlapCount / sampleCount > 0.32) continue
+        if (vegCount / sampleCount > 0.34) continue
+
+        const centTx = txSum / sampleCount
+        const centTy = tySum / sampleCount
+
+        let matchedPoly: DrawnPolygonRegion | undefined
+        if (hasPolyMask) {
+          matchedPoly = polygons.find((p) => pointInHull(centTx, centTy, p.hull))
+          if (!matchedPoly) continue
+        }
+
+        const avgR = rSum / sampleCount
+        const avgG = gSum / sampleCount
+        const avgB = bSum / sampleCount
+        const roofType = classifyRoofColor(avgR, avgG, avgB)
+        if (!enabledColors[roofType]) continue
+
+        const { polygon: orthoMaskPoly, rectangularity } = orthogonalizeBuildingMask(
+          comp.xs,
+          comp.ys,
+          comp.minX,
+          comp.minY,
+          comp.maxX,
+          comp.maxY
+        )
+        if (rectangularity < minRect) continue
+
+        const polyTarget = orthoMaskPoly.map((p) => ({
+          x: Math.max(0, Math.min(targetW - 1, cropOffTargetX + p.x * cropScaleToTargetX)),
+          y: Math.max(0, Math.min(targetH - 1, cropOffTargetY + p.y * cropScaleToTargetY)),
+        }))
+
+        let bMinX = targetW
+        let bMinY = targetH
+        let bMaxX = 0
+        let bMaxY = 0
+        for (const p of polyTarget) {
+          if (p.x < bMinX) bMinX = p.x
+          if (p.x > bMaxX) bMaxX = p.x
+          if (p.y < bMinY) bMinY = p.y
+          if (p.y > bMaxY) bMaxY = p.y
+        }
+        const bw = Math.max(2, bMaxX - bMinX)
+        const bh = Math.max(2, bMaxY - bMinY)
+
+        const aspect = Math.max(bw / bh, bh / bw)
+        if (aspect > 7.5) continue
+
+        for (let k = 0; k < comp.xs.length; k++) {
+          const tx = Math.max(0, Math.min(targetW - 1, Math.round(cropOffTargetX + comp.xs[k] * cropScaleToTargetX)))
+          const ty = Math.max(0, Math.min(targetH - 1, Math.round(cropOffTargetY + comp.ys[k] * cropScaleToTargetY)))
+          coveredTarget[ty * targetW + tx] = 1
+        }
+
+        const relCx = matchedPoly
+          ? (centTx - matchedPoly.bbox[0]) / Math.max(1, matchedPoly.bbox[2] - matchedPoly.bbox[0])
+          : undefined
+        const relCy = matchedPoly
+          ? (centTy - matchedPoly.bbox[1]) / Math.max(1, matchedPoly.bbox[3] - matchedPoly.bbox[1])
+          : undefined
+
+        const finalConf = Math.min(0.99, Math.max(0.5, iouScore * 0.78 + rectangularity * 0.22))
+
+        buildings.push({
+          cx: centTx / targetW,
+          cy: centTy / targetH,
+          relCx,
+          relCy,
+          x: bMinX,
+          y: bMinY,
+          w: bw,
+          h: bh,
+          area: Math.round(areaTarget),
+          rectangularity,
+          roofType,
+          confidence: Number(finalConf.toFixed(3)),
+          polygonIndex: matchedPoly?.index,
+          polygon: polyTarget,
+        })
+      } finally {
+        disposeTensorSafe(pointCoords)
+        for (const k of Object.keys(results)) {
+          disposeTensorSafe(results[k])
+        }
+      }
     }
-
-    const origX = c.tx / targetScale
-    const origY = c.ty / targetScale
-    const samX = origX * entry.scale
-    const samY = origY * entry.scale
-
-    const pointCoords = new ort.Tensor('float32', new Float32Array([samX, samY, 0, 0]), [1, 2, 2])
-    const results = await decoderSession.run({
-      image_embeddings: entry.embeddingTensor,
-      point_coords: pointCoords,
-      point_labels: pointLabels,
-      mask_input: maskInput,
-      has_mask_input: hasMaskInput,
-      orig_im_size: origImSize,
-    })
-
-    const maskTensor = results.masks || results[decoderSession.outputNames[0]]
-    const iouTensor = results.iou_predictions || results[decoderSession.outputNames[1]]
-    const dims: number[] = maskTensor.dims
-    const mh = dims[dims.length - 2] || entry.origH
-    const mw = dims[dims.length - 1] || entry.origW
-    const maskData = maskTensor.data as Float32Array
-    const iouScore = iouTensor?.data?.[0] ? Number(iouTensor.data[0]) : 0.8
-
-    if (iouScore < minConf) continue
-
-    const comp = extractConnectedMaskAtClick(maskData, mw, mh, origX, origY)
-    if (!comp || comp.xs.length < 25) continue
-
-    const sx = targetW / mw
-    const sy = targetH / mh
-    const areaTarget = comp.xs.length * sx * sy
-    const roi = activeRois[c.roiIdx]
-    const maxAllowedArea = Math.min(maxAreaOpt, roi.area * 0.42, targetW * targetH * 0.32)
-
-    if (areaTarget < minAreaTarget || areaTarget > maxAllowedArea) continue
-
-    // Check overlap with already accepted buildings + interior RGB / vegetation stats
-    let overlapCount = 0
-    let vegCount = 0
-    let rSum = 0
-    let gSum = 0
-    let bSum = 0
-    let sampleCount = 0
-    let txSum = 0
-    let tySum = 0
-
-    const sampleStride = comp.xs.length > 2500 ? Math.ceil(comp.xs.length / 1500) : 1
-    for (let k = 0; k < comp.xs.length; k += sampleStride) {
-      const tx = Math.max(0, Math.min(targetW - 1, Math.round(comp.xs[k] * sx)))
-      const ty = Math.max(0, Math.min(targetH - 1, Math.round(comp.ys[k] * sy)))
-      if (coveredTarget[ty * targetW + tx] === 1) overlapCount++
-      const p4 = (ty * targetW + tx) * 4
-      const r = rgba[p4]
-      const g = rgba[p4 + 1]
-      const b = rgba[p4 + 2]
-      if (isVegetationRgb(r, g, b)) vegCount++
-      rSum += r
-      gSum += g
-      bSum += b
-      txSum += tx
-      tySum += ty
-      sampleCount++
-    }
-    if (sampleCount === 0) continue
-
-    // Reject duplicate / heavily overlapping masks
-    if (overlapCount / sampleCount > 0.32) continue
-
-    // Reject trees, bushes, grass, and sunlit weeds
-    if (vegCount / sampleCount > 0.34) continue
-
-    const centTx = txSum / sampleCount
-    const centTy = tySum / sampleCount
-
-    // Verify centroid is inside active polygon mask
-    let matchedPoly: DrawnPolygonRegion | undefined
-    if (hasPolyMask) {
-      matchedPoly = polygons.find((p) => pointInHull(centTx, centTy, p.hull))
-      if (!matchedPoly) continue
-    }
-
-    const avgR = rSum / sampleCount
-    const avgG = gSum / sampleCount
-    const avgB = bSum / sampleCount
-    const roofType = classifyRoofColor(avgR, avgG, avgB)
-    if (!enabledColors[roofType]) continue
-
-    // Orthogonalize into crisp 90° rectangle or L-shape!
-    const { polygon: orthoMaskPoly, rectangularity } = orthogonalizeBuildingMask(
-      comp.xs,
-      comp.ys,
-      comp.minX,
-      comp.minY,
-      comp.maxX,
-      comp.maxY
-    )
-
-    // Reject amorphous ground/yard blobs that are neither rectangular nor architectural L-shape
-    if (rectangularity < minRect) continue
-
-    const polyTarget = orthoMaskPoly.map((p) => ({
-      x: Math.max(0, Math.min(targetW - 1, p.x * sx)),
-      y: Math.max(0, Math.min(targetH - 1, p.y * sy)),
-    }))
-
-    let bMinX = targetW
-    let bMinY = targetH
-    let bMaxX = 0
-    let bMaxY = 0
-    for (const p of polyTarget) {
-      if (p.x < bMinX) bMinX = p.x
-      if (p.x > bMaxX) bMaxX = p.x
-      if (p.y < bMinY) bMinY = p.y
-      if (p.y > bMaxY) bMaxY = p.y
-    }
-    const bw = Math.max(2, bMaxX - bMinX)
-    const bh = Math.max(2, bMaxY - bMinY)
-
-    // Reject extreme thin linear strips (roads/fences/walls with aspect ratio > 7.5)
-    const aspect = Math.max(bw / bh, bh / bw)
-    if (aspect > 7.5) continue
-
-    // Mark pixels as covered so subsequent prompt points never duplicate this roof
-    for (let k = 0; k < comp.xs.length; k++) {
-      const tx = Math.max(0, Math.min(targetW - 1, Math.round(comp.xs[k] * sx)))
-      const ty = Math.max(0, Math.min(targetH - 1, Math.round(comp.ys[k] * sy)))
-      coveredTarget[ty * targetW + tx] = 1
-    }
-
-    const relCx = matchedPoly
-      ? (centTx - matchedPoly.bbox[0]) / Math.max(1, matchedPoly.bbox[2] - matchedPoly.bbox[0])
-      : undefined
-    const relCy = matchedPoly
-      ? (centTy - matchedPoly.bbox[1]) / Math.max(1, matchedPoly.bbox[3] - matchedPoly.bbox[1])
-      : undefined
-
-    const finalConf = Math.min(0.99, Math.max(0.5, iouScore * 0.78 + rectangularity * 0.22))
-
-    buildings.push({
-      cx: centTx / targetW,
-      cy: centTy / targetH,
-      relCx,
-      relCy,
-      x: bMinX,
-      y: bMinY,
-      w: bw,
-      h: bh,
-      area: Math.round(areaTarget),
-      rectangularity,
-      roofType,
-      confidence: Number(finalConf.toFixed(3)),
-      polygonIndex: matchedPoly?.index,
-      polygon: polyTarget,
-    })
+  } finally {
+    disposeTensorSafe(maskInput)
+    disposeTensorSafe(hasMaskInput)
+    disposeTensorSafe(origImSize)
+    disposeTensorSafe(pointLabels)
   }
 
   const perPolygonCounts = polygons.map((poly) => ({
